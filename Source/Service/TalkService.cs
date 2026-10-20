@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
 using RimTalk.Data;
+using RimTalk.Error;
 using RimTalk.Prompt;
 using RimTalk.Source.Data;
 using RimTalk.UI;
@@ -20,22 +21,8 @@ namespace RimTalk.Service;
 public static class TalkService
 {
     private static readonly List<TalkType> PriorityTalkTypes = [TalkType.Urgent, TalkType.User, TalkType.Announcement];
-
-
-    public static int PendingTalksCount
-    {
-        get
-        {
-            int count = 0;
-            foreach (Pawn pawn in Cache.Keys)
-            {
-                var ps = Cache.Get(pawn);
-                if (ps != null)
-                    count += ps.TalkResponses.Count + ps.IncomingCount;
-            }
-            return count;
-        }
-    }
+    private static InteractionDef _cachedInteractionDef;
+    private static InteractionDef RimTalkInteractionDef => _cachedInteractionDef ??= DefDatabase<InteractionDef>.GetNamedSilentFail("RimTalkInteraction");
 
     /// <summary>
     /// Initiates the process of generating a conversation. It performs initial checks and then
@@ -52,9 +39,17 @@ public static class TalkService
         if (!SleepDialogueTracker.TryRefreshRequest(talkRequest)) return false;
 
         PawnState pawn1 = Cache.Get(talkRequest.Initiator);
-        if (!talkRequest.TalkType.IsFromUser() && (pawn1 == null || !pawn1.CanGenerateTalk())) return false;
+        bool isFromUser = talkRequest.TalkType.IsFromUser();
+        if (!isFromUser && (pawn1 == null || !pawn1.CanGenerateTalk())) return false;
         
-        if (!settings.AllowSimultaneousConversations && AnyPawnHasPendingResponses()) return false;
+        // User requests preempt the ongoing conversation, so the single-conversation gate applies to
+        // auto-generated talks only. The parent-ignored cascade doesn't doom lines whose parent was
+        // already spoken, so drop every pawn's leftover lines explicitly.
+        if (!settings.AllowSimultaneousConversations)
+        {
+            if (!isFromUser && AnyPawnHasPendingResponses()) return false;
+            if (isFromUser) IgnoreAllPendingResponses();
+        }
 
         // Ensure the recipient is valid and capable of talking.
         PawnState pawn2 = talkRequest.Recipient != null ? Cache.Get(talkRequest.Recipient) : null;
@@ -63,9 +58,6 @@ public static class TalkService
             talkRequest.Recipient = null;
         }
 
-        // Recipient may have just been nulled above; `?.` keeps IsPlayer() from being
-        // called on null, which returned true when no player pawn existed and inserted a
-        // null that NREd downstream in GetPawnStatusFull (rim-universe).
         bool isPlayerAnnouncement = talkRequest.IsAnnouncement && talkRequest.Recipient?.IsPlayer() == true;
         Pawn mainPawn = isPlayerAnnouncement ? talkRequest.Recipient : talkRequest.Initiator;
 
@@ -73,10 +65,11 @@ public static class TalkService
         if (isPlayerAnnouncement) nearbyPawns.Insert(0, talkRequest.Initiator);
         else if (talkRequest.Recipient != null && talkRequest.Recipient.IsPlayer()) nearbyPawns.Insert(0, talkRequest.Recipient);
 
-        var (status, isInDanger) = mainPawn.GetPawnStatusFull(nearbyPawns, talkRequest.IsAnnouncement);
+        var (status, bareStatus, isInDanger) = mainPawn.GetPawnStatus(nearbyPawns, talkRequest.IsAnnouncement);
         
-        // Avoid spamming generations if the pawn's status hasn't changed recently.
-        if (!talkRequest.TalkType.IsFromUser() && talkRequest.TalkType != TalkType.Interaction && status == pawn1.LastStatus && pawn1.RejectCount < 2)
+        // Avoid spamming generations if the pawn's status hasn't changed recently (skip check for explicit events/quests/user).
+        bool isEventOrQuest = talkRequest.TalkType is TalkType.Event or TalkType.QuestOffer or TalkType.QuestEnd;
+        if (!talkRequest.TalkType.IsFromUser() && talkRequest.TalkType != TalkType.Interaction && !isEventOrQuest && status == pawn1.LastStatus && pawn1.RejectCount < 2)
         {
             pawn1.RejectCount++;
             return false;
@@ -116,14 +109,44 @@ public static class TalkService
         // Store dialogue participants for disambiguating duplicate pawn names during async streaming response processing
         talkRequest.Participants = pawns;
 
-        // Delegate prompt assembly to PromptManager (Handles Simple/Advanced modes and fallbacks)
-        talkRequest.PromptMessages = PromptManager.Instance.BuildMessages(talkRequest, pawns, status);
-        
-        // Update prompt with the actual rendered content (important for Advanced Mode history)
-        var extracted = PromptManager.ExtractUserPrompt(talkRequest.PromptMessages);
-        if (!string.IsNullOrEmpty(extracted))
+        string promptStatus = status;
+        if (talkRequest.IsMonologue)
         {
-            talkRequest.Prompt = extracted;
+            string currentJob = mainPawn.jobs?.curDriver?.GetReport();
+            bool isRepeatedMonologue = !isInDanger && !isEventOrQuest
+                && !string.IsNullOrEmpty(currentJob) && currentJob == pawn1.LastSpokenActivity;
+            pawn1.LastSpokenActivity = currentJob;
+
+            if (isRepeatedMonologue)
+            {
+                promptStatus = bareStatus;
+            }
+        }
+        else
+        {
+            pawn1.LastSpokenActivity = null;
+        }
+
+        // Delegate prompt assembly to PromptManager (Handles Simple/Advanced modes and fallbacks)
+        talkRequest.PromptMessages = PromptManager.Instance.BuildMessages(talkRequest, pawns, promptStatus);
+        if (AIErrorHandler.TryHandlePromptFailure(talkRequest, pawn1))
+            return true;
+
+        // Update prompt with the actual rendered Dialogue Prompt content (excluding trailing reminders)
+        var dpSegment = talkRequest.PromptMessageSegments?.FirstOrDefault(s =>
+            s.EntryId == BuiltInPromptIds.DialoguePrompt ||
+            string.Equals(s.EntryName, BuiltInPromptNames.DialoguePrompt, StringComparison.OrdinalIgnoreCase));
+        if (dpSegment != null && !string.IsNullOrEmpty(dpSegment.Content))
+        {
+            talkRequest.Prompt = dpSegment.Content;
+        }
+        else
+        {
+            var extracted = PromptManager.ExtractUserPrompt(talkRequest.PromptMessages);
+            if (!string.IsNullOrEmpty(extracted))
+            {
+                talkRequest.Prompt = extracted;
+            }
         }
         
         // Offload the AI request and processing to a background thread to avoid blocking the game's main thread.
@@ -145,6 +168,30 @@ public static class TalkService
             Cache.Get(initiator).IsGeneratingTalk = true;
             
             var receivedResponses = new List<TalkResponse>();
+
+            Pawn addressedPawn = null;
+            if (talkRequest.TalkType.IsFromUser() && !talkRequest.IsAnnouncement)
+            {
+                addressedPawn = !talkRequest.Initiator.IsPlayer() ? talkRequest.Initiator : talkRequest.Recipient;
+                if (addressedPawn == null || addressedPawn.IsPlayer())
+                {
+                    var participants = talkRequest.Participants;
+                    if (participants != null)
+                    {
+                        for (int p = 0; p < participants.Count; p++)
+                        {
+                            if (participants[p] != null && !participants[p].IsPlayer())
+                            {
+                                addressedPawn = participants[p];
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            bool directiveProcessed = false;
+            bool directiveModified = false;
 
             // Call the streaming chat service. The callback is executed as each piece of dialogue is parsed.
             await AIService.ChatStreaming(talkRequest, talkResponse =>
@@ -169,14 +216,52 @@ public static class TalkService
                         talkResponse.ParentTalkId = receivedResponses.Last().Id;
                     }
 
-                    // Who said it, so the NEXT line can be addressed to them.
-                    TalkHistory.RecordSpeaker(talkResponse.Id, talkResponse.Name);
-
                     // All LLM-generated dialogue in response to an announcement are conversational replies,
                     // NOT announcements themselves (the actual announcement is the initiator's user prompt).
                     if (talkRequest.IsAnnouncement || talkResponse.TalkType == TalkType.Announcement)
                     {
                         talkResponse.TalkType = TalkType.User;
+                    }
+                    else
+                    {
+                        talkResponse.TalkType = talkRequest.TalkType;
+                    }
+
+                    // Process player directives before queueing so HasDirectiveModified is set before the bubble displays
+                    if (!directiveProcessed && talkResponse.Directives != null && talkRequest.TalkType.IsFromUser() && (Settings.Get()?.Context?.EnableMemory ?? false))
+                    {
+                        directiveProcessed = true;
+                        if (talkRequest.IsAnnouncement)
+                        {
+                            var uniquePawns = talkRequest.Participants ?? [talkRequest.Initiator];
+                            bool anyMod = false;
+                            for (int p = 0; p < uniquePawns.Count; p++)
+                            {
+                                var targetPawn = uniquePawns[p];
+                                if (targetPawn != null && !targetPawn.IsPlayer())
+                                {
+                                    if (Hediff_Persona.GetOrAddNew(targetPawn)?.UpdateDirectives(talkResponse.Directives) == true)
+                                        anyMod = true;
+                                }
+                            }
+                            talkResponse.HasDirectiveModified = anyMod;
+                        }
+                        else if (addressedPawn != null && !addressedPawn.IsPlayer())
+                        {
+                            directiveModified = Hediff_Persona.GetOrAddNew(addressedPawn)?.UpdateDirectives(talkResponse.Directives) == true;
+                        }
+                    }
+
+                    if (directiveModified)
+                    {
+                        var target = pawnState.Pawn == addressedPawn
+                            ? talkResponse
+                            : receivedResponses.FirstOrDefault(r => r.Name == addressedPawn?.LabelShort);
+                        if (target != null)
+                        {
+                            target.HasDirectiveModified = true;
+                            directiveModified = false;
+                        }
                     }
 
                     receivedResponses.Add(talkResponse);
@@ -195,12 +280,12 @@ public static class TalkService
         }
         catch (Exception ex)
         {
-            Logger.Error(ex.StackTrace);
+            Logger.Error($"Dialogue generation failed: {ex}");
         }
         finally
         {
             var pState = Cache.Get(initiator);
-            if (pState != null) pState.IsGeneratingTalk = false;
+            pState?.IsGeneratingTalk = false;
         }
     }
 
@@ -213,14 +298,23 @@ public static class TalkService
         string serializedResponses = JsonUtil.SerializeToJson(responses);
         var uniquePawns = talkRequest.Participants ?? [talkRequest.Initiator];
 
-        for (int i = 0; i < uniquePawns.Count; i++)
+        bool isUserSpeech = talkRequest.TalkType.IsFromUser() || talkRequest.IsAnnouncement;
+        bool useCompact = Settings.Get()?.Context?.UseCompactHistory ?? true;
+        string historyPrompt = !string.IsNullOrWhiteSpace(talkRequest.CausalPrompt)
+            ? talkRequest.CausalPrompt
+            : isUserSpeech
+                ? talkRequest.RawPrompt ?? prompt
+                : !useCompact ? talkRequest.RawPrompt ?? talkRequest.TalkType.ToString() : null;
+
+        foreach (var pawn in uniquePawns)
         {
-            var pawn = uniquePawns[i];
             if (pawn != null)
             {
-                TalkHistory.AddMessageHistory(pawn, prompt, serializedResponses);
+                TalkHistory.AddMessageHistory(pawn, historyPrompt, serializedResponses);
             }
         }
+
+        EncounterTracker.Notify_DialogueFinished(talkRequest);
     }
 
     /// <summary>
@@ -255,7 +349,7 @@ public static class TalkService
             // Skip this talk if the pawn is currently unable to speak.
             if (!pawnState.CanDisplayTalk())
             {
-                pawnState.IgnoreTalkResponse();
+                pawnState.IgnoreAllTalkResponses();
                 continue;
             }
 
@@ -269,7 +363,7 @@ public static class TalkService
                 }
                 else
                 {
-                    pawnState.IgnoreTalkResponse();
+                    pawnState.IgnoreAllTalkResponses();
                     continue;
                 }
             }
@@ -312,6 +406,21 @@ public static class TalkService
     {
         Task.Run(() => GenerateAndProcessTalkAsync(talkRequest));
     }
+    
+    public static int PendingTalksCount
+    {
+        get
+        {
+            int count = 0;
+            foreach (Pawn pawn in Cache.Keys)
+            {
+                var ps = Cache.Get(pawn);
+                if (ps != null)
+                    count += ps.TalkResponses.Count + ps.IncomingCount;
+            }
+            return count;
+        }
+    }
 
     /// <summary>
     /// Dequeues a talk and updates its history as either spoken or ignored.
@@ -327,86 +436,22 @@ public static class TalkService
         TalkHistory.AddSpoken(talkResponse.Id);
         var apiLog = ApiHistory.GetApiLog(talkResponse.Id);
         if (apiLog != null)
+        {
             apiLog.SpokenTick = GenTicks.TicksGame;
+            apiLog.SpokenTime = DateTime.Now;
+        }
 
         Overlay.NotifyLogUpdated();
         return talkResponse;
     }
 
-
-    /// <summary>
-    /// Who a generated line is addressed to. rim-universe S169, from JK's screenshot:
-    /// four lines of an obvious back-and-forth, every one of them logged as a
-    /// monologue.
-    ///
-    /// It was `talk.GetTarget() ?? pawn`. GetTarget reads the model's optional
-    /// "target" field, and the prompt only asks for it "if social interaction
-    /// occurs" — so 61% of lines in a real session carry none, and the fallback made
-    /// every one of those speakers their own recipient. That is the monologue signature, and it
-    /// silently disabled ApplySocialEffects too, which is guarded on
-    /// `pawn != recipient`.
-    ///
-    /// Three sources, most reliable first:
-    ///
-    ///  1. What the model said, when it said anything.
-    ///  2. The speaker of the line this one is REPLYING to. Not a guess — the
-    ///     ParentTalkId link is built as the stream arrives.
-    ///  3. The only other person in the scene, when there is exactly one. Two people
-    ///     in a room are talking to each other; three might not be, so a crowd falls
-    ///     through rather than being assigned a recipient at random.
-    ///
-    /// Falls back to the speaker, which is a real monologue: a lone colonist muttering
-    /// is a thing this mod deliberately does.
-    /// </summary>
-    private static Pawn RecipientOf(Pawn pawn, TalkResponse talk)
-    {
-        var stated = talk.GetTarget();
-        if (stated != null && stated != pawn) return stated;
-
-        var parentSpeaker = TalkHistory.GetSpeaker(talk.ParentTalkId);
-        if (parentSpeaker != null)
-        {
-            var replyingTo = Cache.GetByName(parentSpeaker)?.Pawn;
-            if (replyingTo != null && replyingTo != pawn) return replyingTo;
-        }
-
-        var others = PawnSelector.GetAllNearByPawns(pawn)
-            .Where(p => p != null && p != pawn && !p.Dead && (p.RaceProps?.Humanlike ?? false))
-            .Take(2)
-            .ToList();
-
-        return others.Count == 1 ? others[0] : pawn;
-    }
-
-    /// <summary>
-    /// Whether a social memory ABOUT this pawn will still resolve after a save.
-    /// rim-universe #47.
-    ///
-    /// Thought_MemorySocial stores its subject by reference. A raider talks, a
-    /// colonist gains a memory pointing at them, the raider dies and their corpse
-    /// burns, and the save carries a reference to nothing — which RimWorld reports as
-    /// "referenced (xml node name: otherPawn) but is not deep-saved. This will cause
-    /// errors during loading", sixteen times in one session and forty-six in the one
-    /// before.
-    ///
-    /// The player's own people are the ones the save keeps and the only ones a lasting
-    /// opinion is worth holding. A raider being memorable is not worth a corrupt load,
-    /// and RimTalk having a view on somebody already over the horizon buys nothing.
-    ///
-    /// Not a claim about who may TALK — enemies and other factions still speak, and
-    /// their lines still appear. Only about who gets a permanent memory written about
-    /// them.
-    /// </summary>
-    private static bool Persists(Pawn p) =>
-        p != null
-        && (p.RaceProps?.Humanlike ?? false)
-        && (p.IsFreeColonist || p.IsSlaveOfColony || p.IsPrisonerOfColony);
-
     private static void CreateInteraction(Pawn pawn, TalkResponse talk)
     {
         // Create the interaction log entry, which triggers the display of the talk bubble in-game.
-        InteractionDef intDef = DefDatabase<InteractionDef>.GetNamed("RimTalkInteraction");
-        var recipient = RecipientOf(pawn, talk);
+        InteractionDef intDef = RimTalkInteractionDef;
+        if (intDef == null) return;
+
+        var recipient = talk.GetTarget() ?? pawn;
         var playLogEntryInteraction = new PlayLogEntry_RimTalkInteraction(intDef, pawn, recipient, null);
         var apiLog = ApiHistory.GetApiLog(talk.Id);
         if (apiLog != null)
@@ -416,12 +461,17 @@ public static class TalkService
         playLogEntryInteraction.InteractionType = talk.GetInteractionType();
         playLogEntryInteraction.TalkType = talk.TalkType;
 
+        if (talk.HasDirectiveModified)
+        {
+            playLogEntryInteraction.HasDirective = true;
+        }
+
         if (playLogEntryInteraction.CachedString.NullOrEmpty())
             return;
         
         Find.PlayLog.Add(playLogEntryInteraction);
 
-        if (Settings.Get().ApplyMoodAndSocialEffects && pawn != recipient && Persists(recipient) && Persists(pawn))
+        if (Settings.Get().ApplyMoodAndSocialEffects && pawn != recipient)
         {
             var interactionType = talk.GetInteractionType();
             var memory = interactionType.GetThoughtDef();
@@ -434,6 +484,12 @@ public static class TalkService
                 }
             }
         }
+    }
+
+    private static void IgnoreAllPendingResponses()
+    {
+        foreach (var pawnState in Cache.GetAll())
+            pawnState.IgnoreAllTalkResponses(PriorityTalkTypes);
     }
 
     private static bool AnyPawnHasPendingResponses()

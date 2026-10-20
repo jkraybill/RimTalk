@@ -1,211 +1,271 @@
-<p align="center">
-  <a href="https://github.com/jlibrary/RimTalk/pulls">
-    <img src="https://img.shields.io/badge/PRs-welcome-brightgreen.svg" alt="PRs Welcome">
-  </a>
-  <a href="https://github.com/jlibrary/RimTalk/blob/main/LICENSE">
-    <img src="https://img.shields.io/badge/License-CC%20BY--NC--SA%204.0-lightgrey.svg" alt="license"/>
-  </a>
-  <a href="manifest.json">
-    <img src="https://img.shields.io/badge/version-1.5,1.6-blue.svg" alt="version">
-  </a>
-  <a href="#">
-    <img src="https://img.shields.io/badge/platform-steam-green.svg" alt="platform">
-  </a>
-</a>
+# RimTalk
 
+Ever wonder what your colonists are actually talking about when they chat around the campfire or pass each other in the hallway?
 
-<html>
-    <h1 align="center">
-      RimTalk 
-    </h1>
-    <h3 align="center">
-      AI-Powered Dialogue MOD framework for RimWorld
-    </h3>
-</html>
+RimTalk replaces the repetitive canned interactions in RimWorld with real conversations. Every line of dialogue is generated on the fly by an LLM, shaped by each colonist's backstory, traits, mood, health, relationships, and whatever is happening around the colony. A grumpy brawler vents about eating without a table. An exhausted cook brags about a simple meal. A sarcastic doctor checks in on a patient they barely tolerate. Colonists speak with distinct voices because the mod feeds the model everything it needs to produce them.
 
-> Latest Update: 01/20/2026
+Generated dialogue shows up as overhead speech bubbles and gets recorded into social logs and episodic memory. The entire AI pipeline runs asynchronously off the main thread, so the game never hitches while waiting for a response.
 
-## 1. Overview
+## How It Works
 
-Bring your colonists to life with RimTalk, a revolutionary mod that uses AI to generate dynamic and context-aware dialogue for your pawns. Gone are the days of repetitive and generic interactions. With RimTalk, every conversation is unique, reflecting the pawn's current mood, thoughts, and situation.
+When a social interaction fires (chitchat, insult, romance attempt, mental break, or any modded interaction), RimTalk intercepts it and runs it through a four-stage pipeline:
 
-RimTalk integrates directly with AI to generate dialogue in real-time. The mod analyzes a pawn's current thoughts, actions and many other information to create a prompt for the AI. The AI then generates a line of dialogue that is displayed in a bubble above the pawn's head. This process happens dynamically, creating emergent and immersive conversations that are unique to your colony's story.
+1. **Intercept**: Harmony patches catch vanilla and modded social interactions. The mod checks cooldowns, busy state, and whether the pawn is eligible to talk.
 
-## 2. Features
+2. **Build context (main thread)**: `ContextBuilder` reads live game state and assembles a text profile of each participant. This runs synchronously on Unity's main thread because RimWorld's APIs (`Pawn.*`, `Map.*`, `Find.*`) are not thread-safe. The profile includes everything listed in [Context Categories](#context-categories) below, filtered by user settings.
 
--   **AI-driven, context-rich dialogue:** Generates unique speech based on pawn mood, traits, relationships, and current situation.
--   **Modular prompt presets:** SillyTavern-style entries with role/position control, plus import/export and simple/advanced modes.
--   **Scriban templates:** Powerful C#-like logic, iteration (`for p in pawns`), conditionals, and full access to game objects (`pawn`, `map`, `Find`, etc.).
--   **Structured context control:** Presets and optimization to balance detail, token usage, and conversation history.
--   **Multi-provider support:** Google Gemini, OpenAI-compatible, custom Base URLs, and local providers with multiple configs.
--   **Flexible gameplay filters:** Player dialogue modes, monologue control, and faction/prisoner/slave/baby toggles.
--   **Extensible API:** Public API to register variables/appenders and inject prompt entries for other mods.
+3. **Generate dialogue (background thread)**: The assembled prompt is sent to your configured API endpoint via `Task.Run`. Network I/O happens entirely off the main thread. The game keeps ticking normally.
 
-## 3. Installation & Quick Start
+4. **Display and record (main thread)**: When the response comes back, the mod parses it back on the main thread. The spoken text appears as a speech bubble, an `RimTalkInteraction` entry goes into the social log, and if mood/social effects are enabled, thoughts and opinion changes apply. Significant exchanges get saved to the pawn's episodic memory.
 
-1.  **Subscribe** to the mod on the Steam Workshop.
-2.  **Obtain a free Gemini API key:**
-    *   Go to [Providers & Models](#6).
-    *   Click on "Get an API key".
-    *   Copy the generated API key.
-3.  **Launch RimWorld** and enable the RimTalk mod in the mod list.
-4.  **Open the mod settings** for RimTalk.
-5.  **Paste your API key** into the designated field.
+### Fast-tracking
 
-## 4. Configuration
+Some interaction types skip the normal cooldown timer entirely: `User` (player-directed dialogue), `Announcement` (colony-wide broadcasts), `Interaction` (vanilla social events configured in Fast-Track settings), and `Urgent` (combat, danger). These can also preempt a currently generating request if it is lower priority.
 
-Settings are organized into four tabs: Basic, Prompt Presets, Context Filter, and Event Filter.
+### Episodic Memory
 
-### 4.1 Basic Settings
+Each pawn maintains up to 25 memories with weighted half-life decay (default 4 days, 7 days for core traumas). Memories include interpersonal events (rescues, insults, witnessed kills), permanent milestones, and player-issued directives. A 5-hour debounce window prevents duplicate entries from rapid-fire events. These memories are injected into the prompt so colonists recall past interactions naturally.
 
--   **API setup:** Simple mode (single key) or Advanced mode (multiple cloud configs, local provider, custom Base URL).
--   **Talk interval:** AI cooldown between pawn lines.
--   **Interaction handling:** Override non-RimTalk interactions and allow simultaneous conversations.
--   **Dialogue visibility:** Display speech while drafted and continue dialogue while sleeping.
--   **Gameplay toggles:** Allow monologues; allow slaves, prisoners, other factions, enemies, babies, and non-human pawns.
--   **Custom conversation:** Player dialogue mode (Disabled/Manual/AI-driven) and player name.
--   **Effects & performance:** Apply mood/social effects, disable AI at high game speed, and choose button display mode.
+## Context Categories
 
-### 4.2 Prompt Presets (Simple/Advanced)
+RimTalk pulls the following data from the game to build each prompt. Every category can be toggled on or off in **Mod Settings > RimTalk > Context Filter**.
 
--   **Simple mode:** A single instruction field for quick tuning.
--   **Advanced mode:** Preset library with activate/duplicate/rename, entry enable/disable, and import/export.
--   **Entry controls:** Role (System/User/Assistant), position (Relative/InChat), and in-chat depth.
--   **Scriban helpers:** Variable insert menu and preview panel for built-in and runtime variables.
+**Pawn**:
+Name, gender, biological and chronological age, xenotype, notable genes, backstory (childhood + adulthood), traits with descriptions, ideology and precepts, faction, role (colonist/prisoner/slave/visitor), current job, skill proficiencies (grouped by tier), health conditions (injuries, diseases, pain level, bleeding, implants, missing parts), mood percentage, active mental state, recent thoughts, social relations and opinion scores, equipped weapon and apparel, and episodic memories.
 
-### 4.3 Context Filter
+**Environment**:
+Time of day, date, quadrum, season, year, outdoor temperature, active weather, room role, room beauty, room cleanliness, terrain, nearby surroundings, and colony wealth.
 
--   **Presets:** Essential, Standard, Comprehensive, and Custom.
--   **Optimization:** Toggle context optimization and set max pawn context count.
--   **History depth:** Configure conversation history lines.
--   **Pawn info:** Race/genes/ideology/backstory/traits/skills/health/mood/thoughts/relations/equipment/prisoner-slave status.
--   **Environment:** Time/date/season/weather/location/temperature/terrain/beauty/cleanliness/surroundings/wealth.
+**Incidents**:
+Active raids, psychic phenomena, environmental threats (solar flares, toxic fallout, cold snaps), quest letters, and map-level notifications.
 
-### 4.4 Event Filter
+## Quick Start
 
--   **Archivable types:** Choose which in-game messages/letters are included.
--   **Category grouping:** Letters, Messages, and Other are listed separately for quick filtering.
--   **Safe defaults:** `Verse.Message` is disabled by default; reset restores defaults.
+1. Open **Options > Mod Settings > RimTalk**.
+2. Pick a connection mode:
+   * **Google Gemini**: Paste a free API key from Google AI Studio.
+   * **Player2**: Launch the Player2 desktop app for auto-connect, or paste your key.
+   * **Custom**: Point to OpenAI, Claude, DeepSeek, Grok, OpenRouter, OpenCode Zen/GO, or a local server (Ollama at `localhost:11434`, LM Studio at `localhost:1234`).
+3. Click **Verify / Fetch Models**, pick a model from the dropdown.
 
-## 5. Prompt System & Scriban Basics
+Any endpoint that supports the OpenAI chat completion format (`POST /v1/chat/completions`) will work.
 
-RimTalk supports three levels of prompt setup, so you are not forced to use presets.
+## Non-Human Dialogue
 
--   **Simple mode (plaintext system context):** A single instruction field; RimTalk appends context automatically.
--   **Simple preset (dialogue + context):** Minimal preset that concatenates `{{prompt}}` with `{{context}}`.
--   **Complex preset (advanced Scriban):** Full template control with logic, loops, and direct access to RimWorld objects.
+Human colonists talk by default. Animals, mechanoids, and ghouls cannot speak unless you administer a **Vocal Link Catalyst** (`VocalLinkCatalyst`) to them. This is a single-use item (found under the Drugs category) that installs the `VocalLinkImplant` hediff, enabling dialogue, speech bubbles, and memory tracking for that creature.
 
-Complex presets use **Scriban**, a powerful templating engine. You can use C#-style logic, access properties of pawns, iterate over lists, and even call utility methods.
+## Notable Settings
 
--   **Core Objects:** Use `{{pawn}}` for the initiator, `{{recipient}}` for the target, and `{{pawns}}` for the list of participants.
--   **Property Access:** Access any public field or property (e.g., `{{pawn.LabelShort}}`, `{{pawn.gender}}`, `{{pawn.social}}` for relations summary, `{{map.weather}}`).
--   **Conditionals:** `{{ if recipient != null }}Talking to {{ recipient.LabelShort }}{{ else }}Monologue{{ end }}`.
--   **Loops:** `{{ for p in pawns }} * {{ p.LabelShort }} ({{ p.GetRole }}){{ end }}`.
--   **History:** `{{chat.history}}` inserts the conversation log formatted as `[Role] Message`.
+All settings are in **Mod Settings > RimTalk**. Most are self-explanatory. These are the ones worth knowing about:
 
-Example JSON prompt template:
+* **Override All Interactions** (`ProcessNonRimTalkInteractions`): When on, vanilla and modded social interactions get intercepted and regenerated through AI. The gear icon next to this opens **Fast-Track Interactions**, where you pick which interaction types bypass the cooldown.
+* **Apply Mood & Social Effects** (`ApplyMoodAndSocialEffects`): Lets AI-generated dialogue apply in-game mood thoughts (`RimTalk_Chitchat`, `RimTalk_KindWords`, `RimTalk_Slighted`) and shift relationship opinions.
+* **Pause AI on High Speed** (`DisableAiAtSpeed`): Suspends dialogue generation at 3x or 4x speed to avoid burning tokens while fast-forwarding.
+* **Condensed Dialogue History** (`UseCompactHistory`): Packs past conversation turns into a single text block to save tokens. Better for cloud models. Local models sometimes echo the `prompt:` markers, so switch to multi-turn format (`chat.history_raw`) for those. Details in [dialogue-history-architecture.md](Docs/dialogue-history-architecture.md).
+* **Context Compression** (`EnableContextOptimization`): Truncates pawn profiles to fit smaller context windows. Useful for local models.
+* **Version Rollback** (`VersionSwitcher`): Copies assemblies from `LastVersion/` into a local mod folder to recover from bad Steam updates.
 
-```json
+## Diagnostics
+
+`Ctrl + Left-Click` the RimTalk toggle in the bottom-right corner to open the debug window. Four view modes:
+
+* **By Time**: Chronological log of every prompt. Shows timestamp, pawn, interaction type, round-trip latency, token cost, and status (Generating, Spoken, Failed, Expired).
+* **By Pawn**: Token usage and chat frequency aggregated per colonist. Useful for spotting runaway chatter loops.
+* **Active Requests**: Live view of pending request queues and multi-turn reply chains.
+* **Memory Log**: Episodic memory inspector showing interpersonal events, weights, half-life decay, milestones, and player directives.
+
+The header panel shows a rolling 60-second token graph (blue = prompt tokens, green = completion tokens). Expanding blue bars mean context bloat.
+
+Click any row to open the **API Log** (`Dialog_ApiLog`). Left pane shows the exact JSON sent to the API. Right pane shows the raw response, HTTP status, and latency. You can toggle **Edit** mode, modify the prompt text, validate JSON in real time, and hit **Resend** to test prompt changes live without restarting.
+
+## Prompt Customization (Scriban)
+
+RimTalk uses the [Scriban](https://github.com/scriban/scriban) template engine. Templates evaluate synchronously on the main thread inside `PromptPresetAssembler`, so they have safe access to all RimWorld game objects.
+
+### Variables
+
+| Variable | What it is |
+|---|---|
+| `{{ pawn }}` | The speaking colonist. Fields: `.LabelShort`, `.traits`, `.skills`, `.health`, `.mood`, `.thoughts`, `.relations`, `.memory`, `.equipment`, `.genes`, `.ideology`, `.location`, `.surroundings` |
+| `{{ recipient }}` | Who they are talking to. Same fields as `pawn`. Null during monologues, always guard with `{{ if recipient }}`. |
+| `{{ pawns }}` | List of all participants. Iterate with `{{ for p in pawns }}`. |
+| `{{ game }}` | World clock: `.time`, `.hour`, `.date`, `.day`, `.quadrum`, `.season`, `.year`, `.weather`, `.temperature`, `.wealth` |
+| `{{ events }}` | Formatted summary of active raids, threats, and letters on the map. |
+| `{{ chat.history }}` | Condensed dialogue history (default). Use `{{ chat.history_raw }}` for multi-turn format. |
+| `{{ prompt }}` | The trigger text ("insulted by John", "just woke up", "quest completed"). |
+| `{{ context }}` | Full formatted profile of the speaker. |
+| `{{ memory }}` | Reciprocal impressions and directives between speaker and recipient. |
+| `{{ json.format }}` | Output schema instructions for structured JSON response. |
+| `{{ json.anchor }}` | Trailing JSON reinforcement appended to user input. |
+| `{{ lang }}` | Active game language name ("English", "Korean", "German"). |
+| `{{ is_user }}` | True if the player character is involved. |
+
+Browse all available variables (including ones registered by other mods) with live in-game values: **Mod Settings > RimTalk > Prompt Setting > Reference**.
+
+### Filters
+
+* `{{ pawn | IsInCombat }}` : true if fighting or targeted by hostiles.
+* `{{ pawn | IsInDanger }}` : true during combat, fire, hypothermia, or severe mental break.
+* `{{ pawn | GetRole }}` : returns "Colonist", "Prisoner", "Slave", "Visitor", or "Enemy".
+* `{{ prompt | Sanitize }}` : strips XML tags, null characters, and unescaped quotes.
+* `{{ random 1 100 }}` : random integer between min and max.
+
+### Example Template
+
+```scriban
+Roleplay as the RimWorld colonist described below. Speak in {{ lang }} (1-2 short sentences).
+{{ json.format }}
+
+[Initiator]
+Name: {{ pawn.LabelShort }} ({{ GetRole pawn }})
+Health: {{ pawn.health }} | Mood: {{ pawn.mood }}
+Traits: {{ pawn.traits }} | Thoughts: {{ pawn.thoughts }}
+{{ if pawn.memory }}Memories: {{ pawn.memory }}{{ end }}
+
+{{ if recipient }}
+[Target]
+Name: {{ recipient.LabelShort }} ({{ GetRole recipient }})
+Relations: {{ pawn.relations }}
+{{ else }}
+(Talking to themselves)
+{{ end }}
+
+[Environment]
+Time: {{ game.time }}, {{ game.season }} Year {{ game.year }} | Weather: {{ game.weather }}
+{{ if events }}Events: {{ events }}{{ end }}
+
+{{ chat.history }}
+
+[Current Situation]
+{{ prompt }}
+
+{{ json.anchor }}
+```
+
+## Modder API
+
+Third-party mods integrate with RimTalk through `RimTalk.API.RimTalkPromptAPI`. Reference `RimTalk.dll` with `<Private>false</Private>` in your `.csproj` so the DLL does not ship with your mod.
+
+### Soft Dependency Setup
+
+Isolate all RimTalk type references behind a runtime check so your mod loads fine without RimTalk installed:
+
+```csharp
+using Verse;
+
+public static class RimTalkCompat
 {
-  "system": "You are generating in-world dialogue for RimWorld. Keep it concise and immersive.",
-  "player": "{{settings.PlayerName}}",
-  "context": {
-    "dialogue_type": "{{ctx.DialogueType}}",
-    "dialogue_status": "{{ctx.DialogueStatus}}",
-    "pawn": {
-      "name": "{{pawn.name}}",
-      "profile": "{{pawn.profile}}",
-      "mood": "{{pawn.mood}}",
-      "relations": "{{pawn.social}}"
-    },
-    "nearby_pawns": [
-      {{ for p in pawns | array.offset 1 }}
-      { "name": "{{p.name}}", "role": "{{p.role}}" }{{ if !for.last }},{{ end }}
-      {{ end }}
-    ],
-    "environment": {
-      "time": "{{hour}}h",
-      "weather": "{{map.weather}}",
-      "location": "{{pawn.location}}"
+    public static bool IsActive => ModsConfig.IsActive("cj.rimtalk");
+
+    public static void Initialize()
+    {
+        if (!IsActive) return;
+        RegisterInternal();
     }
-  },
-  "history": "{{chat.history}}",
-  "user_prompt": "{{prompt}}"
+
+    // JIT-compiled only when RimTalk is actually loaded
+    private static void RegisterInternal()
+    {
+        RimTalk.API.RimTalkPromptAPI.RegisterPawnVariable(
+            modId: "yourmod.packageid",
+            variableName: "magic_energy",
+            provider: pawn => "100/100",
+            description: "Current mana pool"
+        );
+    }
 }
 ```
 
-Please check more presets in [PreSetList](preset.md)
+### Custom Template Variables
 
-## 6. Providers & Models
+```csharp
+// Pawn-scoped: accessible as {{ pawn.cyberware }} and {{ recipient.cyberware }}
+RimTalkPromptAPI.RegisterPawnVariable(
+    modId: "yourmod.packageid",
+    variableName: "cyberware",
+    provider: pawn => HasAugments(pawn) ? "Augmented" : "Natural"
+);
 
-<a id="6"></a>
+// Environment-scoped: accessible as {{ radiation }}
+RimTalkPromptAPI.RegisterEnvironmentVariable(
+    modId: "yourmod.packageid",
+    variableName: "radiation",
+    provider: map => GetRadiationLevel(map).ToString()
+);
 
-Only the hard-coded provider endpoints are listed here. Custom providers (Anthropic and other providers) are intentionally omitted.
+// Context-scoped: receives the full PromptContext (speaker, recipient, topic, map)
+RimTalkPromptAPI.RegisterContextVariable(
+    modId: "yourmod.packageid",
+    variableName: "hostility_reason",
+    provider: ctx => ctx.TalkRequest?.Recipient?.HostileTo(ctx.CurrentPawn) == true
+        ? "Border dispute" : "None"
+);
+```
 
-| Provider | Endpoint | Models | Notes |
-| --- | --- | --- | --- |
-| Google Gemini | `https://generativelanguage.googleapis.com/v1beta/openai/chat/completions` | `https://generativelanguage.googleapis.com/v1beta/openai/models` |  |
-| OpenAI | `https://api.openai.com/v1/chat/completions` | `https://api.openai.com/v1/models` |  |
-| DeepSeek | `https://api.deepseek.com/v1/chat/completions` | `https://api.deepseek.com/models` |  |
-| Grok (xAI) | `https://api.x.ai/v1/chat/completions` | `https://api.x.ai/v1/models` |  |
-| GLM (zAI) | `https://api.z.ai/api/paas/v4/chat/completions` | `https://api.z.ai/api/paas/v4/models` |  |
-| GLM (zAI Coding Plan) | `https://api.z.ai/api/coding/paas/v4/chat/completions` | `https://api.z.ai/api/coding/paas/v4/models` |  |
-| OpenRouter | `https://openrouter.ai/api/v1/chat/completions` | `https://openrouter.ai/api/v1/models` | Adds `HTTP-Referer` and `X-Title` headers |
-| Qwen (Intl) | `https://dashscope-intl.aliyuncs.com/compatible-mode/v1/chat/completions` | `https://dashscope-intl.aliyuncs.com/compatible-mode/v1/models` |  |
-| Qwen (CN) | `https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions` | `https://dashscope.aliyuncs.com/compatible-mode/v1/models` |  |
-| Player2 | `https://api.player2.game` |  | Open your Player2 App while in game |
+### Triggering Dialogue
 
-## 7. Troubleshooting
+```csharp
+using RimTalk.Data;
+using Verse;
 
-*   **No dialogue appearing:** Make sure you've entered a valid Gemini API key in the mod settings.
-*   **Frequent pauses in dialogue:** You may be hitting rate limits. Consider increasing the Talk Interval setting.
-*   **API key issues:** Ensure your API key is correctly copied from API platform without extra spaces.
+Cache.Get(caster)?.AddTalkRequest(
+    prompt: $"cast {spellName} on {target?.LabelShort ?? "the area"}",
+    recipient: target
+);
+```
 
-We suggest that you post feedback on github issues, steam comments, Reddit or other platforms for us to solve problem.
+### Context Hooks
 
-## 8. How to Expand
+Append, prepend, or override sections of the generated context:
 
-Contribution workflow:
--   **Fork the repo** and create a feature branch.
--   **Make changes**, run in-game testing, and validate your prompt output.
--   **Open a PR** with a short summary and testing notes.
+```csharp
+using RimTalk.API;
 
-Common PR example: add a new `{{xxx}}` variable
-1) Use `ContextHookRegistry.RegisterContextVariable` (or `RegisterPawnVariable`) in your mod's initialization.
-2) If you want to modify existing template data, use `ContextHookRegistry.RegisterPawnHook`.
-3) Variables are automatically available in Scriban templates.
-4) (Optional) Add a translation entry in `VariableDefinitions.cs` to expose it in the variable list UI.
-5) Test in-game with a prompt entry that includes `{{xxx}}`, confirm output and edge cases.
+// Append to pawn health context
+RimTalkPromptAPI.RegisterPawnHook(
+    modId: "yourmod.packageid",
+    category: ContextCategories.Pawn.Health,
+    operation: ContextHookRegistry.HookOperation.Append,
+    handler: (pawn, current) => current + $"; Infection Risk: {GetRisk(pawn)}%"
+);
 
-## 9. Compatibility & Notes
+// Inject an entirely new section after Traits
+RimTalkPromptAPI.InjectPawnSection(
+    modId: "yourmod.packageid",
+    sectionName: "cult_rank",
+    anchor: ContextCategories.Pawn.Traits,
+    position: ContextHookRegistry.InjectPosition.After,
+    provider: pawn => $"Cult Rank: {GetRank(pawn)}"
+);
+```
 
-RimTalk is designed to be compatible with most other mods, but it does add a few Defs that can affect gameplay or UI:
+### Prompt Entry Registration
 
--   **ThingDef:** `VocalLinkCatalyst` (a usable item in the Drugs category; grants the Vocal Link implant).
--   **HediffDef:** `VocalLinkImplant` (enables speech for non-human pawns) and `RimTalk_PersonaData` (hidden data store).
--   **ThoughtDef:** `RimTalk_Chitchat`, `RimTalk_KindWords`, `RimTalk_Slighted` (social thoughts that can affect mood/opinion when enabled).
--   **InteractionDef:** `RimTalkInteraction` (adds a social interaction entry and log text).
--   **JobDef:** `ApplyVocalLinkCatalyst` (job driver for using the catalyst).
--   **MainButtonDef:** `RimTalkDebug` (adds the overlay/debug launcher button).
+Register prompt entries that persist across preset resets:
 
-If you are using mods that heavily rewrite social systems or interaction logs, check for conflicts with the thoughts/interactions above.
+```csharp
+var entry = RimTalkPromptAPI.CreatePromptEntry(
+    name: "Magic Lore Rules",
+    content: "When discussing magic, use academic terminology.",
+    role: PromptRole.System,
+    sourceModId: "yourmod.packageid"
+);
+RimTalkPromptAPI.RegisterModDefaultEntry(entry);
+```
 
-## 10. Opensource Expansions
+## Compatibility
 
-- Feature Expansions
-  - [RimTalk Expand Memory](https://github.com/sanguodxj-byte/RimTalk-ExpandMemory)
-  - [RimTalk Expand Actions](https://github.com/sanguodxj-byte/RimTalk-ExpandActions)
-  - [RimTalk Expand Literature](https://github.com/Alchuang22-dev/RimTalk-Literature-Expansion)
-  - [RimTalk TTS](https://github.com/whatismyname0/RimTalkTTSModule)
-- Context and Prompt
-  - [RimTalk Prompt Enhance](https://github.com/a398276230-debug/rimtalk-prompt-enhance)
-  - [RimTalk Event Plus](https://github.com/SaltGin/RimTalkEventPlus)
-  - [RimTalk Persona Director](https://steamcommunity.com/sharedfiles/filedetails/?id=3619548407)
-  - [RimTalk Quests](https://github.com/Laurence-042/RimTalk---Quests)
+RimTalk adds the following Defs. If you run mods that rewrite social systems, these are the touch points to check:
 
-## 11. Credits
+* `InteractionDef`: `RimTalkInteraction`
+* `ThingDef`: `VocalLinkCatalyst`
+* `HediffDef`: `VocalLinkImplant`, `RimTalk_PersonaData`
+* `ThoughtDef`: `RimTalk_Chitchat`, `RimTalk_KindWords`, `RimTalk_Slighted`
+* `JobDef`: `ApplyVocalLinkCatalyst`
+* `MainButtonDef`: `RimTalkDebug`
 
-**Development:** Juicy
+## Credits
 
-License under CC BY-NC-SA 4.0 International. 
+Development: Juicy
 
+License: CC BY-NC-SA 4.0 International

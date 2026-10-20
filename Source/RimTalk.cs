@@ -2,6 +2,7 @@ using System.Linq;
 using RimTalk.Client;
 using RimTalk.Data;
 using RimTalk.Error;
+using RimTalk.PawnMemory;
 using RimTalk.Patch;
 using RimTalk.Service;
 using RimTalk.UI;
@@ -19,6 +20,7 @@ public class RimTalk : GameComponent
     {
         base.StartedNewGame();
         Reset();
+        EncounterTracker.Reset();
         PostLoadInit();
     }
 
@@ -46,7 +48,6 @@ public class RimTalk : GameComponent
             settings.CurrentCloudConfigIndex = 0;
         }
 
-        AIErrorHandler.ResetQuotaWarning();
         TickManagerPatch.Reset();
         AIClientFactory.Clear();
         AIService.Clear();
@@ -63,6 +64,7 @@ public class RimTalk : GameComponent
             Stats.Reset();
             TalkRequestPool.Clear();
             ApiHistory.Clear();
+            MemoryHistory.Clear();
         }
 
         Cache.InitializePlayerPawn();

@@ -18,7 +18,6 @@ internal static class TickManagerPatch
     private static double TalkInterval => Settings.Get().TalkInterval;
     private static bool _noApiKeyMessageShown;
     private static bool _initialCacheRefresh;
-    private static bool _chatHistoryCleared;
     private static int _lastTalkEndTick;
 
     internal static void MarkCacheRefreshed()
@@ -45,27 +44,13 @@ internal static class TickManagerPatch
         if (!_initialCacheRefresh || IsNow(UpdateCacheInterval))
         {
             Cache.Refresh();
+            if (!_initialCacheRefresh)
+            {
+                ArchivePatch.SyncActiveLetters();
+            }
             _initialCacheRefresh = true;
         }
         
-        if (IsNow(1))
-        {
-            // Collapse LLM history nightly rather than wiping it. rim-universe #9:
-            // repetitive dialogue is a real problem and amnesia is a real fix, but it
-            // costs everything a pawn has ever said. The digest keeps the speech and
-            // drops the scenery, which is most of the tokens and none of the memory.
-            int currentHour = CommonUtil.GetInGameHour(Find.TickManager.TicksAbs, Find.WorldGrid.LongLatOf(Find.CurrentMap.Tile));
-            if (currentHour == 0 && !_chatHistoryCleared)
-            {
-                TalkHistory.CollapseAll();
-                _chatHistoryCleared = true;
-            }
-            else if (currentHour != 0)
-            {
-                _chatHistoryCleared = false;
-            }
-        }
-
         if (!_noApiKeyMessageShown && Settings.Get().GetActiveConfig() == null)
         {
             Messages.Message("RimTalk.TickManager.ApiKeyMissing".Translate(), MessageTypeDefOf.NegativeEvent,
@@ -107,32 +92,21 @@ internal static class TickManagerPatch
 
         if (selectedPawn != null)
         {
-            // Own queue before the pool. rim-universe #40: the pool holds map-wide
-            // events whose Initiator is overwritten with whoever was selected, so a
-            // pool line is something this pawn merely witnessed. Answering a witnessed
-            // event before the remark you just made yourself is what put the courtship
-            // in the log after the line about the sick knot.
-            var pawnState = Cache.Get(selectedPawn);
-            var ownRequest = pawnState?.GetNextTalkRequest();
-            var talkGenerated = ownRequest != null && TalkService.GenerateTalk(ownRequest);
+            // 1. ALWAYS try to get from the general pool first.
+            var talkGenerated = TryGenerateTalkFromPool(selectedPawn);
 
-            // 2. Then the general pool.
-            if (!talkGenerated)
-                talkGenerated = TryGenerateTalkFromPool(selectedPawn);
-
-            // 3. Fallback: generate based on current context if nothing else worked.
-            //
-            // Upstream passes a null prompt here, so the model has nothing but the
-            // profile and the environment envelope -- which is why untopiced dialogue
-            // is all weather, meals and bedrolls. A conversation with no topic cannot
-            // have a SMALL topic, so there is nothing for the situation to collide
-            // with either (#34, #35). rim-universe #38.
-            //
-            // Seeded from what the pawn is actually doing. Thin, but real, and it is
-            // replaced by a Need (#30) once those exist.
+            // 2. If the pawn has a specific talk request, try generating it
             if (!talkGenerated)
             {
-                TalkRequest talkRequest = new TalkRequest(FallbackTopic(selectedPawn), selectedPawn, talkType: TalkType.Chitchat);
+                var pawnState = Cache.Get(selectedPawn);
+                if (pawnState?.GetNextTalkRequest() != null)
+                    talkGenerated = TalkService.GenerateTalk(pawnState.GetNextTalkRequest());
+            }
+
+            // 3. Fallback: generate based on current context if nothing else worked
+            if (!talkGenerated)
+            {
+                TalkRequest talkRequest = new TalkRequest(null, selectedPawn, talkType: TalkType.Chitchat);
                 TalkService.GenerateTalk(talkRequest);
             }
         }
@@ -183,22 +157,6 @@ internal static class TickManagerPatch
         UserRequestPool.Remove(pawn);
         state.TalkRequests.Remove(request);
         TalkRequestPool.AddToHistory(request, RequestStatus.Expired);
-    }
-
-    /// <summary>
-    /// Something for an otherwise topicless conversation to be about. rim-universe #38.
-    /// Deliberately modest: the pawn's current activity is concrete, already computed,
-    /// and is not already in the profile block the way mood and thoughts are.
-    /// </summary>
-    private static string FallbackTopic(Pawn pawn)
-    {
-        var activity = pawn?.GetActivity();
-        // A whole clause, not a fragment. The first version emitted "while hauling
-        // steel" as a standalone topic line -- a dangling subordinate clause with
-        // nothing to attach to, which the model then invented a referent for.
-        return string.IsNullOrWhiteSpace(activity)
-            ? null
-            : $"{pawn.LabelShort} is {activity.StripTags().ToLower()}";
     }
 
     private static bool TryGenerateTalkFromPool(Pawn pawn)

@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using RimTalk.Data;
+using RimTalk.PawnMemory;
 using RimTalk.Source.Data;
 using RimTalk.Service;
 using RimWorld;
@@ -12,13 +13,14 @@ using Cache = RimTalk.Data.Cache;
 
 namespace RimTalk.Util;
 
-public static class PawnUtil
+public static partial class PawnUtil
 {
+    private const float SeverePainThreshold = 0.4f;
+    private const float DangerBleedRateThreshold = 0.3f;
+    private const float DangerLethalSeverityThreshold = 0.8f;
+
     public static bool IsTalkEligible(this Pawn pawn)
     {
-        // Guard explicitly. This used to fall out of IsPlayer() returning true for
-        // null when no player pawn existed, which answered "yes, eligible" for a
-        // null pawn -- accidentally safe, and wrong.
         if (pawn == null) return false;
         if (pawn.IsPlayer()) return true;
         if (pawn.HasVocalLink()) return true;
@@ -35,43 +37,52 @@ public static class PawnUtil
                (settings.AllowSlavesToTalk && pawn.IsSlave) ||
                (settings.AllowPrisonersToTalk && pawn.IsPrisoner) ||
                (settings.AllowOtherFactionsToTalk && pawn.IsVisitor()) ||
-               (settings.AllowEnemiesToTalk && pawn.IsEnemy());
+               (settings.AllowEnemiesToTalk && pawn.IsEnemy()) ||
+               (pawn.Faction == null && !pawn.HostileTo(Faction.OfPlayer));
     }
 
     public static HashSet<Hediff> GetHediffs(this Pawn pawn)
     {
-        return pawn?.health.hediffSet.hediffs.Where(hediff => hediff.Visible).ToHashSet();
+        var result = new HashSet<Hediff>();
+        var list = pawn?.health?.hediffSet?.hediffs;
+        if (list == null) return result;
+        for (int i = 0; i < list.Count; i++)
+        {
+            var h = list[i];
+            if (h.Visible) result.Add(h);
+        }
+        return result;
     }
 
     public static bool IsInDanger(this Pawn pawn, bool includeMentalState = false)
     {
         if (pawn == null || pawn.IsPlayer()) return false;
         if (pawn.Dead) return true;
-        if (pawn.Downed) return true;
-        // Being unable to walk is a CONDITION, not a danger. This line made every
-        // immobile pawn permanently "in danger", and DisplayTalk discards every
-        // non-urgent response from a pawn in danger -- so a colonist who lost their
-        // legs could never hold a normal conversation again, silently, forever.
-        // Reported upstream as jlibrary/RimTalk#78 and reproduced here.
-        //
-        // Genuine danger to an immobile pawn is already covered by the hostile,
-        // bleeding, pain, burning and lethal-hediff checks around this one.
+        // Immobility or being downed is a condition, not acute danger - genuine danger (threats, bleeding, pain shock, lethal illness)
+        // is evaluated directly by the criteria below.
         if (pawn.InMentalState && includeMentalState) return true;
         if (pawn.IsBurning()) return true;
         if (pawn.health.hediffSet.PainTotal >= pawn.GetStatValue(StatDefOf.PainShockThreshold)) return true;
-        if (pawn.health.hediffSet.BleedRateTotal > 0.3f) return true;
+        if (pawn.health.hediffSet.BleedRateTotal > DangerBleedRateThreshold) return true;
         if (pawn.CurJobDef == JobDefOf.Flee || pawn.CurJobDef == JobDefOf.FleeAndCower) return true;
         if (pawn.IsInCombat()) return true;
+        if (IsLiveThreat(pawn, pawn.mindState?.meleeThreat)) return true;
 
         // Check severe Hediffs
         foreach (var h in pawn.health.hediffSet.hediffs)
         {
             if (h.Visible && (h.CurStage?.lifeThreatening == true ||
-                              h.def.lethalSeverity > 0 && h.Severity > h.def.lethalSeverity * 0.8f))
+                              h.def.lethalSeverity > 0 && h.Severity > h.def.lethalSeverity * DangerLethalSeverityThreshold))
                 return true;
         }
 
         return false;
+    }
+
+    public static bool IsDownedInPain(this Pawn pawn)
+    {
+        if (pawn == null || !pawn.Downed) return false;
+        return pawn.health?.InPainShock == true || (pawn.health?.hediffSet != null && pawn.health.hediffSet.PainTotal >= SeverePainThreshold);
     }
 
     public static bool IsInCombatOrFire(this Pawn pawn)
@@ -80,45 +91,26 @@ public static class PawnUtil
         return pawn.IsBurning() || pawn.IsInCombat() || pawn.CurJobDef == JobDefOf.Flee || pawn.CurJobDef == JobDefOf.FleeAndCower;
     }
 
-    public static bool IsInPainOrSick(this Pawn pawn)
-    {
-        if (pawn == null || pawn.Dead || pawn.Downed || pawn.IsPlayer()) return false;
-        if (pawn.health?.hediffSet == null) return false;
-
-        if (pawn.health.hediffSet.BleedRateTotal > 0.5f) return true;
-        if (pawn.health.hediffSet.PainTotal >= 0.4f) return true;
-
-        foreach (var h in pawn.health.hediffSet.hediffs)
-        {
-            if (h.Visible && (h.CurStage?.lifeThreatening == true ||
-                              h.def.lethalSeverity > 0 && h.Severity > h.def.lethalSeverity * 0.7f))
-                return true;
-        }
-
-        return false;
-    }
-
     public static bool IsInCombat(this Pawn pawn)
     {
         if (pawn == null) return false;
 
-        // enemyTarget is STICKY. RimWorld does not reliably clear it when a fight
-        // ends, and it survives save/reload, so `enemyTarget != null` alone marks
-        // any pawn who has ever fought as permanently in combat -- permanently
-        // [IN DANGER], permanently urgent tone. Reported upstream as jlibrary/
-        // RimTalk#65 and reproduced here.
-        //
-        // It also silently defeats the preoccupation carry-through (#34): the
-        // effect fires when combat STARTS, and a pawn who is never out of combat
-        // never starts.
+        // enemyTarget is sticky - RimWorld doesn't reliably clear it when a fight ends and it
+        // survives save/reload, so a raw null check marks anyone who's ever fought as permanently
+        // in combat. Only count it while the target is still a live threat.
         var target = pawn.mindState?.enemyTarget;
         if (IsLiveThreat(pawn, target)) return true;
 
-        if (pawn.stances?.curStance is Stance_Busy busy && busy.verb != null)
+        // Hunting and ability casts also put a verb in Stance_Busy; only firing at something hostile is combat.
+        if (pawn.stances?.curStance is Stance_Busy busy && busy.verb != null &&
+            busy.focusTarg.Thing is { } focus && focus.HostileTo(pawn))
+            return true;
+
+        if (pawn.IsBrawlingWithAlly(out _))
             return true;
 
         Pawn hostilePawn = pawn.GetHostilePawnNearBy();
-        return hostilePawn != null && pawn.Position.DistanceTo(hostilePawn.Position) <= 20f;
+        return hostilePawn != null && pawn.Position.DistanceToSquared(hostilePawn.Position) <= 400f;
     }
 
     /// <summary>A remembered target only counts while it is still there and still a threat.</summary>
@@ -127,12 +119,14 @@ public static class PawnUtil
         if (target == null || target.Destroyed || !target.Spawned) return false;
         if (target.Map != pawn.Map) return false;
         if (target is Pawn tp && (tp.Dead || tp.Downed)) return false;
-        return pawn.Position.DistanceTo(target.Position) <= 30f;
+        // A captured raider, tamed animal or recovered berserker stays a remembered target but is no longer hostile.
+        if (!target.HostileTo(pawn)) return false;
+        return pawn.Position.DistanceToSquared(target.Position) <= 900f;
     }
 
     public static string GetRole(this Pawn pawn, bool includeFaction = false)
     {
-        if (pawn == null) return null;
+        if (pawn == null || pawn.IsPlayer()) return null;
         if (pawn.IsPrisoner) return "Prisoner";
         if (pawn.IsSlave) return "Slave";
         if (pawn.IsEnemy())
@@ -146,6 +140,7 @@ public static class PawnUtil
             return includeFaction && pawn.Faction != null ? $"Visitor Group({pawn.Faction.Name})" : "Visitor";
         if (pawn.IsQuestLodger()) return "Lodger";
         if (pawn.IsFreeColonist) return pawn.GetMapRole() == MapRole.Invading ? "Invader" : "Colonist";
+        if (pawn.Faction == null && !pawn.IsColonist) return "Stranger";
         return null;
     }
 
@@ -219,499 +214,6 @@ public static class PawnUtil
         return pawn.ageTracker?.CurLifeStage?.developmentalStage < DevelopmentalStage.Child;
     }
 
-    public static (string, bool) GetPawnStatusFull(this Pawn pawn, List<Pawn> nearbyPawns)
-    {
-        return GetPawnStatusFull(pawn, nearbyPawns, false);
-    }
-
-    public static (string, bool) GetPawnStatusFull(this Pawn pawn, List<Pawn> nearbyPawns, bool isAnnouncement)
-    {
-        var settings = Settings.Get();
-        if (pawn == null) return (null, false);
-        if (pawn.IsPlayer() && !isAnnouncement) return (settings.PlayerName, false);
-
-        bool isInDanger = false;
-        var lines = new List<string>();
-        var relevantPawns = CollectRelevantPawns(pawn, nearbyPawns);
-        bool useOptimization = settings.Context.EnableContextOptimization;
-
-        if (pawn.IsPlayer())
-        {
-            lines.Add(settings.PlayerName);
-        }
-        else
-        {
-            string pawnLabel = GetPawnLabel(pawn, relevantPawns, useOptimization);
-            string pawnActivity = GetPawnActivity(pawn, relevantPawns, useOptimization);
-            if (pawn.IsInDanger())
-            {
-                lines.Add($"{pawnLabel} {pawnActivity} [IN DANGER]");
-                isInDanger = true;
-            }
-            else
-            {
-                lines.Add($"{pawnLabel} {pawnActivity}");
-            }
-        }
-
-        if (nearbyPawns != null && nearbyPawns.Any())
-        {
-            int maxCount = isAnnouncement
-                ? Math.Max(settings.Context.MaxPawnContextCount, nearbyPawns.Count)
-                : settings.Context.MaxPawnContextCount;
-
-            string nearbySection = GetCombinedNearbyList(pawn, nearbyPawns, relevantPawns,
-                useOptimization, maxCount, ref isInDanger);
-
-            lines.Add(nearbySection);
-        }
-        else
-        {
-            lines.Add("Nearby people: none");
-        }
-
-        AddContextualInfo(pawn.IsPlayer() ? nearbyPawns?.FirstOrDefault(p => !p.IsPlayer()) ?? pawn : pawn, lines, ref isInDanger);
-        return (string.Join("\n", lines), isInDanger);
-    }
-
-    // Strips verbose age/stats noise during combat, preserving only the name and essential status (e.g. Slave, Prisoner)
-    private static string GetCompactCombatLabel(Pawn p)
-    {
-        if (p.IsSlave) return $"{p.LabelShort}(Slave)";
-        if (p.IsPrisoner) return $"{p.LabelShort}(Prisoner)";
-        if (p.IsEnemy()) return $"{p.LabelShort}(Enemy)";
-        if (p.IsVisitor()) return $"{p.LabelShort}(Visitor)";
-        if (p.IsQuestLodger()) return $"{p.LabelShort}(Lodger)";
-        return p.LabelShort;
-    }
-
-    private static string GetCombinedNearbyList(Pawn mainPawn, List<Pawn> nearbyPawns,
-        HashSet<Pawn> relevantPawns, bool useOptimization, int maxCount, ref bool situationIsCritical)
-    {
-        if (nearbyPawns == null || !nearbyPawns.Any())
-            return "Nearby: none";
-
-        var pawnsToScan = nearbyPawns.Take(maxCount);
-        var mainTarget = mainPawn.GetAttackTarget();
-
-        var sameTargetPawns = new List<Pawn>();
-        var otherDescriptions = new List<string>();
-        bool localDangerFound = false;
-
-        foreach (var p in pawnsToScan)
-        {
-            if (p == null || p.IsPlayer()) continue;
-
-            if (p.IsInDanger(true) && p.Faction == mainPawn.Faction)
-                localDangerFound = true;
-
-            // Separate allies focusing the speaker's current target to group them together
-            if (mainTarget != null && p.GetAttackTarget() == mainTarget)
-            {
-                sameTargetPawns.Add(p);
-                continue;
-            }
-
-            string label = GetPawnLabel(p, relevantPawns, useOptimization);
-            string extraStatus = p.IsInDanger(true) ? " [!]" : "";
-
-            string entry;
-            var pawnState = Cache.Get(p);
-            if (pawnState != null)
-            {
-                string activity = GetPawnActivity(p, relevantPawns, useOptimization);
-                string talkRequestStr = "";
-                // Do not leak combat battle logs or consume urgent requests of nearby pawns during combat
-                if (!situationIsCritical && !p.IsInDanger() && !mainPawn.IsInCombat() && !p.IsInCombat())
-                {
-                    // PEEK, do not consume. This used to call MarkRequestSpoken, which
-                    // removes the request from the queue -- so a nearby pawn's pending
-                    // topic was spent decorating SOMEBODY ELSE'S status line and then
-                    // deleted. Gilliam chats about hickory trees, Crosby generates first,
-                    // and the hickory trees are silently destroyed while Crosby talks
-                    // about the weather. rim-universe #38.
-                    //
-                    // Requests expire on their own via IsExpired(), so nothing leaks.
-                    var talkRequest = pawnState.GetNextTalkRequest();
-                    if (talkRequest != null && talkRequest.TalkType != TalkType.Urgent && !p.HostileTo(mainPawn) &&
-                        SleepDialogueTracker.TryRefreshRequest(talkRequest))
-                    {
-                        talkRequestStr = $" - {talkRequest.Prompt}";
-                    }
-                }
-                entry = $"{label} {activity.StripTags()}{extraStatus}{talkRequestStr}";
-            }
-            else
-            {
-                entry = $"{label}{extraStatus}";
-            }
-
-            otherDescriptions.Add(entry);
-        }
-
-        if (localDangerFound)
-            situationIsCritical = true;
-
-        if (sameTargetPawns.Count == 0 && otherDescriptions.Count == 0)
-            return "Nearby: none";
-
-        // Group allies attacking the same target into a single concise line
-        if (sameTargetPawns.Count > 0)
-        {
-            string targets = string.Join(", ", sameTargetPawns.Select(GetCompactCombatLabel));
-            if (otherDescriptions.Count == 0)
-                return $"Nearby fighting same target: {targets}";
-
-            otherDescriptions.Insert(0, $"Fighting same target: {targets}");
-        }
-
-        return "Nearby:\n- " + string.Join("\n- ", otherDescriptions);
-    }
-
-    private static HashSet<Pawn> CollectRelevantPawns(Pawn mainPawn, List<Pawn> nearbyPawns)
-    {
-        var relevantPawns = new HashSet<Pawn> { mainPawn };
-
-        if (mainPawn.CurJob != null)
-            AddJobTargetsToRelevantPawns(mainPawn.CurJob, relevantPawns);
-
-        if (nearbyPawns != null)
-        {
-            relevantPawns.UnionWith(nearbyPawns);
-
-            foreach (var nearby in nearbyPawns.Where(p => p.CurJob != null))
-                AddJobTargetsToRelevantPawns(nearby.CurJob, relevantPawns);
-        }
-
-        return relevantPawns;
-    }
-
-    private static string GetPawnLabel(Pawn pawn, HashSet<Pawn> relevantPawns, bool useOptimization)
-    {
-        if (useOptimization)
-            return pawn.LabelShort;
-
-        return relevantPawns.Contains(pawn)
-            ? ContextHelper.GetDecoratedName(pawn)
-            : pawn.LabelShort;
-    }
-
-    private static string GetPawnActivity(Pawn pawn, HashSet<Pawn> relevantPawns, bool useOptimization)
-    {
-        string activity = pawn.GetActivity();
-
-        if (useOptimization || string.IsNullOrEmpty(activity))
-            return activity;
-
-        return DecorateText(activity, relevantPawns);
-    }
-
-    private static void AddContextualInfo(Pawn pawn, List<string> lines, ref bool isInDanger)
-    {
-        if (pawn.IsVisitor())
-        {
-            lines.Add("Visiting user colony");
-            return;
-        }
-
-        if (pawn.IsFreeColonist && pawn.GetMapRole() == MapRole.Invading)
-        {
-            if (pawn.HasActiveHostiles())
-                lines.Add("You are away from colony, attacking to capture enemy settlement");
-            else
-            {
-                lines.Add("You secured/captured enemy settlement; destroying remaining enemy assets or gathering loot");
-                return;
-            }
-        }
-
-        if (pawn.IsEnemy())
-        {
-            if (pawn.GetMapRole() == MapRole.Invading)
-            {
-                var lord = pawn.GetLord()?.LordJob;
-                if (lord is LordJob_StageThenAttack || lord is LordJob_Siege)
-                    lines.Add("waiting to invade user colony");
-                else
-                    lines.Add("invading user colony");
-            }
-            else
-            {
-                if (pawn.HasActiveHostiles())
-                    lines.Add("Fighting to protect your home from being captured");
-                else
-                {
-                    lines.Add("Defended settlement; secured victory over invaders (destroying remnants/loot)");
-                    return;
-                }
-            }
-        }
-
-        // Check for hostiles and threat scale
-        var (threatCount, nearestHostile, threatSummary, dangerAssessment, isSevere) = pawn.GetHostileThreatInfo();
-        if (nearestHostile != null)
-        {
-            float distance = pawn.Position.DistanceTo(nearestHostile.Position);
-            Faction referenceFaction = GetReferenceFaction(pawn);
-            bool isMentalBreak = threatCount == 1 && nearestHostile.InMentalState && referenceFaction != null && nearestHostile.Faction == referenceFaction;
-            string scaleLabel = isMentalBreak
-                ? "Mental Break"
-                : (threatCount == 1 ? "1 Hostile" : $"{threatCount} Hostiles");
-
-            if (distance <= 10f)
-            {
-                lines.Add($"Combat ({dangerAssessment}): Engaging in battle with {GetThreatLabel(nearestHostile, referenceFaction)}!");
-                isInDanger = true;
-            }
-            else if (distance <= 20f)
-            {
-                lines.Add($"Threat ({dangerAssessment} - {scaleLabel}): {threatSummary} dangerously close!");
-                if (isSevere) isInDanger = true;
-            }
-            else
-            {
-                lines.Add($"Alert ({dangerAssessment} - {scaleLabel}): {threatSummary} in the area (distant, not engaged yet)");
-            }
-        }
-    }
-
-    /// <summary>
-    /// Checks if there are any active, conscious, non-downed hostile pawns on the map.
-    /// </summary>
-    public static bool HasActiveHostiles(this Pawn pawn)
-    {
-        if (pawn?.Map == null) return false;
-
-        Faction referenceFaction = GetReferenceFaction(pawn);
-        if (referenceFaction == null) return false;
-
-        var hostileTargets = pawn.Map.attackTargetsCache?.TargetsHostileToFaction(referenceFaction);
-        if (hostileTargets == null) return false;
-
-        foreach (var target in hostileTargets)
-        {
-            if (target.Thing is not Pawn threatPawn || threatPawn.Downed || threatPawn.Dead)
-                continue;
-
-            if (IsValidThreat(pawn, threatPawn) && GenHostility.IsActiveThreatTo(target, referenceFaction))
-                return true;
-        }
-
-        return false;
-    }
-
-    /// <summary>
-    /// Decorates text by replacing pawn names with their decorated versions
-    /// </summary>
-    private static string DecorateText(string text, HashSet<Pawn> relevantPawns)
-    {
-        if (string.IsNullOrEmpty(text) || relevantPawns == null || !relevantPawns.Any())
-            return text;
-
-        // Build replacement map
-        var replacements = relevantPawns
-            .Select(p => new { Key = p.LabelShort, Value = ContextHelper.GetDecoratedName(p) })
-            .Where(x => !string.IsNullOrEmpty(x.Key))
-            .OrderByDescending(x => x.Key.Length) // Longer names first to avoid partial matches
-            .ToList();
-
-        // Apply replacements
-        return replacements.Aggregate(text, (current, replacement) =>
-            current.Replace(replacement.Key, replacement.Value));
-    }
-
-    public static (int totalCount, Pawn nearest, string summary, string dangerAssessment, bool isSevere) GetHostileThreatInfo(this Pawn pawn)
-    {
-        if (pawn?.Map == null) return (0, null, null, null, false);
-
-        Faction referenceFaction = GetReferenceFaction(pawn);
-        if (referenceFaction == null) return (0, null, null, null, false);
-
-        var hostileTargets = pawn.Map.attackTargetsCache?.TargetsHostileToFaction(referenceFaction);
-        if (hostileTargets == null) return (0, null, null, null, false);
-
-        Pawn closestPawn = null;
-        float closestDistSq = float.MaxValue;
-        int totalCount = 0;
-        float enemyPower = 0f;
-        int fleeingCount = 0;
-        var threatCounts = new Dictionary<string, int>();
-
-        foreach (var target in hostileTargets)
-        {
-            if (!GenHostility.IsActiveThreatTo(target, referenceFaction))
-                continue;
-
-            if (target.Thing is not Pawn threatPawn || threatPawn.Downed || threatPawn.Dead)
-                continue;
-
-            if (!IsValidThreat(pawn, threatPawn))
-                continue;
-
-            totalCount++;
-            enemyPower += threatPawn.kindDef?.combatPower ?? 50f;
-
-            if (threatPawn.MentalStateDef == MentalStateDefOf.PanicFlee ||
-                threatPawn.CurJobDef == JobDefOf.Flee || threatPawn.CurJobDef == JobDefOf.FleeAndCower ||
-                threatPawn.GetLord()?.CurLordToil is LordToil_PanicFlee)
-            {
-                fleeingCount++;
-            }
-
-            string label = GetThreatLabel(threatPawn, referenceFaction);
-            threatCounts[label] = threatCounts.TryGetValue(label, out int c) ? c + 1 : 1;
-
-            float distSq = pawn.Position.DistanceToSquared(threatPawn.Position);
-            if (distSq < closestDistSq)
-            {
-                closestDistSq = distSq;
-                closestPawn = threatPawn;
-            }
-        }
-
-        if (totalCount == 0 || closestPawn == null)
-            return (0, null, null, null, false);
-
-        // Calculate ally combat power on map
-        float allyPower = 0f;
-        var spawnedAllies = pawn.Map.mapPawns?.SpawnedPawnsInFaction(referenceFaction);
-        if (spawnedAllies != null)
-        {
-            foreach (var ally in spawnedAllies)
-            {
-                if (ally.Downed || ally.Dead || !ally.health.capacities.CapableOf(PawnCapacityDefOf.Moving))
-                    continue;
-                allyPower += ally.kindDef?.combatPower ?? 50f;
-            }
-        }
-        if (allyPower < 50f) allyPower = 50f;
-
-        float ratio = enemyPower / allyPower;
-        string dangerAssessment;
-        bool isSevere;
-
-        if (fleeingCount >= totalCount)
-        {
-            dangerAssessment = "Enemies Fleeing";
-            isSevere = false;
-        }
-        else if (ratio < 0.35f)
-        {
-            dangerAssessment = "Low Danger";
-            isSevere = false;
-        }
-        else if (ratio <= 1.25f)
-        {
-            dangerAssessment = "Moderate Danger";
-            isSevere = true;
-        }
-        else
-        {
-            dangerAssessment = "Severe Danger";
-            isSevere = true;
-        }
-
-        string summary = string.Join(", ", threatCounts.Select(kv => kv.Value > 1 ? $"{kv.Key} x{kv.Value}" : kv.Key));
-        return (totalCount, closestPawn, summary, dangerAssessment, isSevere);
-    }
-
-    public static Pawn GetHostilePawnNearBy(this Pawn pawn)
-    {
-        if (pawn?.Map == null) return null;
-
-        Faction referenceFaction = GetReferenceFaction(pawn);
-        if (referenceFaction == null) return null;
-
-        var hostileTargets = pawn.Map.attackTargetsCache?.TargetsHostileToFaction(referenceFaction);
-        if (hostileTargets == null) return null;
-
-        Pawn closestPawn = null;
-        float closestDistSq = float.MaxValue;
-
-        foreach (var target in hostileTargets)
-        {
-            if (!GenHostility.IsActiveThreatTo(target, referenceFaction))
-                continue;
-
-            if (target.Thing is not Pawn threatPawn || threatPawn.Downed || threatPawn.Dead)
-                continue;
-
-            if (!IsValidThreat(pawn, threatPawn))
-                continue;
-
-            float distSq = pawn.Position.DistanceToSquared(threatPawn.Position);
-            if (distSq < closestDistSq)
-            {
-                closestDistSq = distSq;
-                closestPawn = threatPawn;
-            }
-        }
-
-        return closestPawn;
-    }
-
-    private static Faction GetReferenceFaction(Pawn pawn)
-    {
-        if (pawn.IsPrisoner || pawn.IsSlave || pawn.IsFreeColonist ||
-            pawn.IsVisitor() || pawn.IsQuestLodger())
-        {
-            return Faction.OfPlayer;
-        }
-
-        return pawn.Faction;
-    }
-
-    private static bool IsValidThreat(Pawn observer, Pawn threat)
-    {
-        if (Faction.OfPlayer == null)
-            return true;
-
-        // Filter out prisoners/slaves as threats to colonists
-        if (threat.IsPrisoner && threat.HostFaction == Faction.OfPlayer)
-            return false;
-
-        if (threat.IsSlave && threat.HostFaction == Faction.OfPlayer)
-            return false;
-
-        // Prisoners don't threaten each other
-        if (observer.IsPrisoner && threat.IsPrisoner)
-            return false;
-
-        Lord lord = threat.GetLord();
-
-        // Exclude tactically retreating pawns
-        if (lord is { CurLordToil: LordToil_ExitMapFighting or LordToil_ExitMap })
-            return false;
-
-        if (threat.CurJob?.exitMapOnArrival == true)
-            return false;
-
-        // Exclude roaming mech cluster pawns
-        if (threat.RaceProps.IsMechanoid && lord is { CurLordToil: LordToil_DefendPoint })
-            return false;
-
-        return true;
-    }
-
-    private static string GetThreatLabel(Pawn threat, Faction referenceFaction = null)
-    {
-        if (threat == null) return "unknown threat";
-
-        var allyFaction = referenceFaction ?? Faction.OfPlayer;
-        if (allyFaction != null && threat.Faction == allyFaction)
-            return $"{threat.LabelShort} ({threat.MentalStateDef?.label ?? "ally"})";
-
-        if (threat.RaceProps.Humanlike)
-        {
-            if (ModsConfig.BiotechActive && threat.genes?.Xenotype != null)
-                return threat.genes.XenotypeLabel;
-
-            return threat.def.LabelCap.RawText;
-        }
-
-        return threat.KindLabel;
-    }
-
     private static readonly HashSet<string> ResearchJobDefNames =
     [
         "Research",
@@ -723,105 +225,7 @@ public static class PawnUtil
         "RR_LearnRemotely"
     ];
 
-    private static readonly string[] MovementJobPatterns = ["Goto", "Flee", "Wait", "Wander"];
-
-    // Resolves current attack target across ranged aiming stances and melee attack jobs
-    internal static Thing GetAttackTarget(this Pawn pawn)
-    {
-        if (pawn == null) return null;
-        if (pawn.IsAttacking()) return pawn.TargetCurrentlyAimingAt.Thing;
-        if (pawn.CurJob != null && (pawn.CurJob.def == JobDefOf.AttackMelee || pawn.CurJob.def == JobDefOf.AttackStatic))
-            return pawn.CurJob.targetA.Thing;
-        return null;
-    }
-
-    internal static string GetActivity(this Pawn pawn)
-    {
-        if (pawn == null) return null;
-
-        if (pawn.InMentalState)
-            return pawn.MentalState?.InspectLine;
-
-        if (pawn.CurJobDef is null)
-            return null;
-
-        var targetThing = pawn.GetAttackTarget();
-        if (targetThing != null)
-        {
-            string targetLabel = Describer.StripConditionSuffix(targetThing.LabelShortCap);
-            // Only prepend faction owner for structures/items, not for pawns
-            if (targetThing is not Pawn && targetThing.Faction != null && targetThing.Faction != pawn.Faction)
-            {
-                bool isTargetPlayer = targetThing.Faction == Faction.OfPlayer;
-                string ownerPrefix = isTargetPlayer ? "invader's" : $"{targetThing.Faction.Name}'s";
-                return $"Attacking {ownerPrefix} {targetLabel}";
-            }
-            return $"Attacking {targetLabel}";
-        }
-
-        var lord = Describer.StripConditionSuffix(pawn.GetLord()?.LordJob?.GetReport(pawn));
-        var job = Describer.StripConditionSuffix(pawn.jobs?.curDriver?.GetReport());
-
-        string activity = lord == null ? job :
-            job == null ? lord :
-            $"{lord} ({job})";
-
-        if (ResearchJobDefNames.Contains(pawn.CurJob?.def.defName))
-        {
-            activity = AppendResearchProgress(activity);
-        }
-
-        bool Near(LocalTargetInfo t) => t.IsValid && pawn.Position.InHorDistOf(t.Cell, 5f);
-
-        if (pawn.pather?.Moving == true
-            && pawn.CurJob != null
-            && !Near(pawn.CurJob.targetA)
-            && !Near(pawn.CurJob.targetB)
-            && !Near(pawn.CurJob.targetC)
-            && !MovementJobPatterns.Any(p => pawn.CurJob.def.defName.IndexOf(p, StringComparison.OrdinalIgnoreCase) >= 0)) 
-        {
-            // One flowing phrase, not a disconnected "(traveling to)" tag stapled onto a gerund.
-            activity = $"traveling to {activity}";
-        }
-
-        return activity;
-    }
-
-    private static string AppendResearchProgress(string activity)
-    {
-        ResearchProjectDef project = Find.ResearchManager.GetProject();
-        if (project == null) return activity;
-
-        float progress = Find.ResearchManager.GetProgress(project);
-        float percentage = (progress / project.baseCost) * 100f;
-        return $"{activity} (Project: {project.label} - {Describer.Progress(percentage)})";
-    }
-
-    private static void AddJobTargetsToRelevantPawns(Job job, HashSet<Pawn> relevantPawns)
-    {
-        if (job == null) return;
-
-        foreach (TargetIndex index in Enum.GetValues(typeof(TargetIndex)))
-        {
-            try
-            {
-                var target = job.GetTarget(index);
-                if (target == (LocalTargetInfo)(Thing)null)
-                    continue;
-
-                if (target.HasThing && target.Thing is Pawn pawn && relevantPawns.Add(pawn))
-                {
-                    // Recursively add targets from this pawn's job
-                    if (pawn.CurJob != null)
-                        AddJobTargetsToRelevantPawns(pawn.CurJob, relevantPawns);
-                }
-            }
-            catch
-            {
-                // Ignore invalid indices
-            }
-        }
-    }
+    private static readonly TargetIndex[] AllTargetIndices = [TargetIndex.A, TargetIndex.B, TargetIndex.C];
 
     public static MapRole GetMapRole(this Pawn pawn)
     {
@@ -885,9 +289,8 @@ public static class PawnUtil
 
     public static bool IsPlayer(this Pawn pawn)
     {
-        // Guard the null case explicitly: Cache.GetPlayer() is null until the
-        // invisible player pawn is created, and null == null would otherwise make
-        // every null pawn "the player".
+        // Cache.GetPlayer() is null until the invisible player pawn is created, so without
+        // the null guard every null pawn would count as "the player".
         return pawn != null && pawn == Cache.GetPlayer();
     }
 

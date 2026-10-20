@@ -2,6 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text.RegularExpressions;
+using RimTalk.API;
+using RimTalk.Compatibility;
 using RimTalk.Data;
 using RimTalk.Service;
 using Verse;
@@ -38,6 +40,9 @@ public class PromptManager : IExposable
     
     /// <summary>Global variable store (for setvar/getvar)</summary>
     public VariableStore VariableStore = new();
+
+    public bool IsStartupFinished => true;
+    public const string DefaultPresetName = "RimTalk Default";
 
     /// <summary>Gets the currently active preset</summary>
     public PromptPreset GetActivePreset()
@@ -90,44 +95,6 @@ public class PromptManager : IExposable
         return false;
     }
 
-    /// <summary>
-    /// A preset a mod provides: the default template with the mod's own base
-    /// instruction, under a deterministic id so registering it again on the next
-    /// launch finds the one already there — edits the player made to it included.
-    /// Never activated here; the player picks it under Prompt Presets.
-    /// </summary>
-    public PromptPreset RegisterModPreset(string modId, string name, string baseInstruction, string description)
-    {
-        if (Presets.Count == 0) EnsureInitialized();
-
-        var id = PromptEntry.GenerateDeterministicId(modId, "preset_" + name);
-        var existing = Presets.FirstOrDefault(p => p.Id == id);
-        if (existing != null) return existing;
-
-        var preset = CreateDefaultPreset();
-        preset.Id = id;
-        preset.Name = GetUniqueName(name);
-        preset.Description = string.IsNullOrWhiteSpace(description) ? $"Provided by {modId}" : description;
-        preset.SourceModId = modId;
-        preset.IsActive = false;
-
-        var baseEntry = preset.Entries.FirstOrDefault(e =>
-            string.Equals(e.Name, "Base Instruction", StringComparison.OrdinalIgnoreCase));
-        if (baseEntry != null && !string.IsNullOrWhiteSpace(baseInstruction))
-            baseEntry.Content = baseInstruction;
-
-        Presets.Add(preset);
-        return preset;
-    }
-
-    /// <summary>Removes every preset a mod registered. Returns how many.</summary>
-    public int RemoveModPresets(string modId)
-    {
-        var doomed = Presets.Where(p => p.SourceModId == modId).Select(p => p.Id).ToList();
-        foreach (var id in doomed) RemovePreset(id);
-        return doomed.Count;
-    }
-
     /// <summary>Duplicates a preset</summary>
     public PromptPreset DuplicatePreset(string presetId)
     {
@@ -135,6 +102,13 @@ public class PromptManager : IExposable
         if (source == null) return null;
 
         var clone = source.Clone();
+        clone.SourceModId = null;
+        foreach (var entry in clone.Entries)
+        {
+            entry.SourceModId = null;
+            if (!entry.IsBuiltIn)
+                entry.Id = Guid.NewGuid().ToString();
+        }
         
         string baseName = source.Name;
         // Check if name ends with (n) and extract base name if so
@@ -258,7 +232,7 @@ public class PromptManager : IExposable
     {
         return new PromptPreset
         {
-            Name = "RimTalk Default",
+            Name = DefaultPresetName,
             Description = "RimTalk default prompt preset",
             IsActive = true,
             Entries = new List<PromptEntry>
@@ -266,75 +240,175 @@ public class PromptManager : IExposable
                 // 1. System Section
                 new()
                 {
-                    Name = "Base Instruction",
+                    Id = BuiltInPromptIds.BaseInstruction,
+                    Name = BuiltInPromptNames.BaseInstruction,
                     Role = PromptRole.System,
                     Position = PromptPosition.Relative,
                     Content = Constant.DefaultInstruction
                 },
                 new()
                 {
-                    Name = "Pawn Profiles",
+                    Id = BuiltInPromptIds.JsonFormat,
+                    Name = BuiltInPromptNames.JsonFormat,
                     Role = PromptRole.System,
                     Position = PromptPosition.Relative,
-                    Content = "{{context}}"
+                    Content = Constant.DefaultJsonFormatInstruction
                 },
-                // rim-universe #12. This variable was written, wired into the catalogue
-                // and the settings autocomplete, and shipped — and never ran, because
-                // no default preset referenced it and no toggle emitted it. It is the
-                // closest thing RimTalk has to episodic memory, it is grounded in
-                // events the GAME recorded rather than anything the model invented, and
-                // it explicitly excludes RimTalk's own log entries so it cannot echo
-                // the chat history back. A pawn insulted ten minutes ago currently has
-                // no idea unless the resulting thought survived the top-3 Memory cut.
                 new()
                 {
-                    Name = "Recent Events",
+                    Id = BuiltInPromptIds.Context,
+                    Name = BuiltInPromptNames.Context,
                     Role = PromptRole.System,
                     Position = PromptPosition.Relative,
-                    Content = "{{pawn.fullinteraction}}"
+                    Content = BuiltInPromptTokens.Context
                 },
-                // Format LAST, closest to generation. A conversational system prompt
-                // loosens formatting, and RimTalk drops any line it cannot parse.
+                // 2. Events & History Section
                 new()
                 {
-                    Name = "JSON Format",
+                    Id = BuiltInPromptIds.RecentEvents,
+                    Name = BuiltInPromptNames.RecentEvents,
                     Role = PromptRole.System,
                     Position = PromptPosition.Relative,
-                    Content = Constant.JsonInstruction + "\n{{ if settings.ApplyMoodAndSocialEffects }}\n" + Constant.SocialInstruction + "\n{{ end }}"
+                    Content = Constant.DefaultRecentEventsInstruction
                 },
-                // 2. History Section
                 new()
                 {
-                    Name = "Chat History",
-                    Role = PromptRole.User, // Visual placeholder
-                    Position = PromptPosition.Relative,
-                    IsMainChatHistory = true,
-                    Content = "{{chat.history}}"  // Special marker - history will be inserted here
-                },
-                // 3. Prompt Section
-                new()
-                {
-                    Name = "Dialogue Prompt",
+                    Id = BuiltInPromptIds.ChatHistory,
+                    Name = BuiltInPromptNames.ChatHistory,
                     Role = PromptRole.User,
                     Position = PromptPosition.Relative,
-                    Content = "{{prompt}}"
+                    IsMainChatHistory = true,
+                    Content = BuiltInPromptTokens.ChatHistory
+                },
+                // 3. Prompt Section (Immediate intent & situation)
+                new()
+                {
+                    Id = BuiltInPromptIds.DialoguePrompt,
+                    Name = BuiltInPromptNames.DialoguePrompt,
+                    Role = PromptRole.User,
+                    Position = PromptPosition.Relative,
+                    Content = BuiltInPromptTokens.Prompt
                 }
             }
         };
     }
 
-    /// <summary>Resets to default settings</summary>
+    /// <summary>Resets to default settings, keeping active mod defaults</summary>
     public void ResetToDefaults()
     {
-        Presets.Clear();
-        VariableStore.Clear();
-        InitializeDefaults();
-        
-        // Clear blacklist so mod entries can be re-added on next startup
-        foreach (var preset in Presets)
+        ResetToModDefaults();
+    }
+
+    /// <summary>
+    /// Identifies whether a preset was created/duplicated by the user (as opposed to the system default or a mod-provided preset).
+    /// </summary>
+    public bool IsUserCreatedPreset(PromptPreset preset)
+    {
+        if (preset == null) return false;
+
+        // Mod-provided presets belong to mods
+        if (!string.IsNullOrEmpty(preset.SourceModId))
+            return false;
+
+        // "RimTalk Default" is always the system default
+        if (string.Equals(preset.Name, DefaultPresetName, StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        // If this is the only preset and has no mod ID, treat it as the default preset
+        if (Presets.Count > 0 && Presets[0] == preset && !Presets.Any(p => string.Equals(p.Name, DefaultPresetName, StringComparison.OrdinalIgnoreCase)))
+            return false;
+
+        return true;
+    }
+
+    /// <summary>Resets to default settings, restoring active mod defaults while preserving user custom presets</summary>
+    public void ResetToModDefaults()
+    {
+        var userPresets = Presets.Where(IsUserCreatedPreset).Select(p => p.Clone()).ToList();
+        var defaultPreset = CreateDefaultPreset();
+
+        // Replay active mod entries onto the fresh default preset
+        RimTalkPromptAPI.ApplyRegisteredModDefaults(defaultPreset);
+
+        var modPresets = Presets.Where(p => !string.IsNullOrEmpty(p.SourceModId)).Select(p => p.Clone()).ToList();
+
+        var newPresets = new List<PromptPreset> { defaultPreset };
+        foreach (var mp in modPresets)
         {
-            preset.ClearBlacklist();
+            if (!newPresets.Any(p => p.Id == mp.Id))
+                newPresets.Add(mp);
         }
+        foreach (var up in userPresets)
+        {
+            if (!newPresets.Any(p => p.Id == up.Id))
+                newPresets.Add(up);
+        }
+
+        Presets = newPresets;
+        VariableStore.Clear();
+
+        foreach (var preset in Presets)
+            preset.ClearBlacklist();
+
+        if (!Presets.Any(p => p.IsActive) && Presets.Count > 0)
+            Presets[0].IsActive = true;
+    }
+
+    /// <summary>Resets to pure vanilla RimTalk defaults while preserving user custom presets</summary>
+    public void ResetToVanillaDefaults()
+    {
+        var userPresets = Presets.Where(IsUserCreatedPreset).Select(p => p.Clone()).ToList();
+        var defaultPreset = CreateDefaultPreset();
+
+        var newPresets = new List<PromptPreset> { defaultPreset };
+        foreach (var up in userPresets)
+        {
+            if (!newPresets.Any(p => p.Id == up.Id))
+                newPresets.Add(up);
+        }
+
+        Presets = newPresets;
+        VariableStore.Clear();
+
+        foreach (var preset in Presets)
+            preset.ClearBlacklist();
+
+        if (!Presets.Any(p => p.IsActive) && Presets.Count > 0)
+            Presets[0].IsActive = true;
+    }
+
+    /// <summary>
+    /// Checks whether active addons provide any default presets, entries, or variables.
+    /// </summary>
+    public bool HasAddonInjectedDefaults()
+    {
+        if (RimTalkPromptAPI.HasRegisteredModDefaults())
+            return true;
+
+        if (Presets != null)
+        {
+            if (Presets.Any(p => !string.IsNullOrEmpty(p.SourceModId)))
+                return true;
+
+            foreach (var preset in Presets)
+            {
+                if (preset?.Entries == null) continue;
+                if (preset.Entries.Any(e => !string.IsNullOrEmpty(e.SourceModId) || !e.IsBuiltIn))
+                    return true;
+                if (preset.Entries.Any(e => e.IsBuiltIn && !e.Enabled))
+                    return true;
+            }
+        }
+
+        return RimTalkPromptAPI.GetRegisteredCustomVariables().Any();
+    }
+
+    /// <summary>
+    /// Compatibility hook maintained for external addons.
+    /// </summary>
+    public void OnStartupFinished()
+    {
+        CleanOrphanedModEntries();
     }
 
     public void ExposeData()
@@ -342,34 +416,31 @@ public class PromptManager : IExposable
         Scribe_Collections.Look(ref Presets, "presets", LookMode.Deep);
         Scribe_Deep.Look(ref VariableStore, "variableStore");
 
-        // Ensure collections are not null
         Presets ??= new List<PromptPreset>();
         VariableStore ??= new VariableStore();
 
-        // Migration: Fix legacy chat history markers and clean up orphaned mod entries
         if (Scribe.mode == LoadSaveMode.PostLoadInit || Scribe.mode == LoadSaveMode.LoadingVars)
         {
             CleanOrphanedModEntries();
+            PresetMigrator.Migrate(Presets);
+            CaptureExistingModRegistrations();
+        }
+    }
 
-            foreach (var preset in Presets)
+    private void CaptureExistingModRegistrations()
+    {
+        if (Presets == null) return;
+        foreach (var preset in Presets)
+        {
+            if (preset?.Entries == null) continue;
+            foreach (var entry in preset.Entries)
             {
-                // If no entry is marked as history, but we have one with the legacy content tag
-                if (!preset.Entries.Any(e => e.IsMainChatHistory))
+                if (!string.IsNullOrEmpty(entry.SourceModId))
                 {
-                    var legacyEntry = preset.Entries.FirstOrDefault(e => e.Content.Trim() == "{{chat.history}}");
-                    if (legacyEntry != null)
-                    {
-                        legacyEntry.IsMainChatHistory = true;
-                    }
+                    RimTalkPromptAPI.RegisterModDefaultEntry(entry);
                 }
-
-                preset.Entries.RemoveAll(e =>
-                    string.Equals(e.Name, "Legacy Custom Instruction", StringComparison.OrdinalIgnoreCase));
             }
         }
-        
-        // Don't initialize defaults here - game systems may not be ready
-        // Defaults will be initialized lazily when needed
     }
 
     /// <summary>
@@ -379,7 +450,6 @@ public class PromptManager : IExposable
     {
         if (Presets == null || Presets.Count == 0) return;
 
-        // Remove presets whose source mod is no longer active
         Presets.RemoveAll(p => !string.IsNullOrEmpty(p.SourceModId) && !IsModActive(p.SourceModId));
 
         foreach (var preset in Presets)
@@ -422,9 +492,12 @@ public class PromptManager : IExposable
             talkRequest.Participants = pawns;
         }
         
+        if (talkRequest == null) return [];
+        
         // 1. Prepare shared context data
         var (dialogueType, intent, topic) = PromptContextProvider.GetDialogueTypeData(talkRequest, pawns);
         talkRequest.Context = PromptService.BuildContext(pawns, talkRequest.IsAnnouncement);
+        talkRequest.CausalPrompt = TalkHistory.BuildCausalSummary(talkRequest, intent, topic);
         PromptService.DecoratePrompt(talkRequest, pawns, status);
 
         // 2. Build Context Object
@@ -448,7 +521,7 @@ public class PromptManager : IExposable
                 preset,
                 settings.SimpleModeInstruction,
                 Constant.DefaultInstruction,
-                Constant.JsonInstruction + "\n{{ if settings.ApplyMoodAndSocialEffects }}\n" + Constant.SocialInstruction + "\n{{ end }}");
+                Constant.DefaultJsonFormatInstruction);
         }
         else
         {
@@ -462,21 +535,6 @@ public class PromptManager : IExposable
 
         talkRequest.PromptMessageSegments = segments.Count > 0 ? segments : null;
 
-        // Dump the assembled prompt to the game log, gated on RimWorld's own
-        // "Verbose logging" dev option. The debug window is the only other place to
-        // read this and it lives behind a MainButtonDef that is unfindable in a
-        // 130-mod button bar. A log line needs no UI and can be read straight off
-        // disk, which also means Gordo can inspect it without JK relaying anything.
-        if (Prefs.LogVerbose)
-        {
-            var dump = new System.Text.StringBuilder();
-            dump.AppendLine("===== RIMTALK ASSEMBLED PROMPT =====");
-            foreach (var (role, content) in messages)
-                dump.AppendLine($"---- {role} ----\n{content}");
-            dump.Append("===== END PROMPT =====");
-            Util.Logger.Message(dump.ToString());
-        }
-
         return messages.Select(m => ((Role)m.role, m.content)).ToList();
     }
 
@@ -485,14 +543,31 @@ public class PromptManager : IExposable
         PromptContext context,
         List<PromptMessageSegment> segments)
     {
+        bool useCompact = Settings.Get()?.Context?.UseCompactHistory ?? true;
+        if (!useCompact)
+        {
+            var legacyMarker = preset.Entries.FirstOrDefault(e => e.Enabled && e.Position == PromptPosition.Relative && e.IsMainChatHistory);
+            List<(Role role, string message)> legacyHistory = null;
+            if (legacyMarker != null)
+            {
+                var marker = legacyMarker.Content?.Trim().ToLowerInvariant() ?? "";
+                legacyHistory = marker.Contains("history_simplified")
+                    ? context.GetChatHistory(simplified: true)
+                    : context.GetChatHistory(simplified: false);
+            }
+
+            return LegacyMultiTurnPromptBuilder.AssembleMessages(
+                preset,
+                content => ScribanParser.Render(content, context),
+                legacyHistory,
+                segments);
+        }
+
         var markerEntry = preset.Entries.FirstOrDefault(e => e.Enabled && e.Position == PromptPosition.Relative && e.IsMainChatHistory);
         List<(Role role, string message)> history = null;
         if (markerEntry != null)
         {
-            var marker = markerEntry.Content.Trim().ToLowerInvariant();
-            history = marker.Contains("history_simplified")
-                ? context.GetChatHistory(simplified: true)
-                : context.ChatHistory;
+            history = context.GetChatHistory(simplified: true);
         }
 
         return PromptPresetAssembler.AssembleMessages(
@@ -500,5 +575,38 @@ public class PromptManager : IExposable
             content => ScribanParser.Render(content, context),
             history,
             segments);
+    }
+
+    // --- Mod preset API (restored for Chronicle compatibility) ---
+
+    public PromptPreset RegisterModPreset(string modId, string name, string baseInstruction, string description)
+    {
+        if (Presets.Count == 0) EnsureInitialized();
+
+        var id = PromptEntry.GenerateDeterministicId(modId, "preset_" + name);
+        var existing = Presets.FirstOrDefault(p => p.Id == id);
+        if (existing != null) return existing;
+
+        var preset = CreateDefaultPreset();
+        preset.Id = id;
+        preset.Name = GetUniqueName(name);
+        preset.Description = string.IsNullOrWhiteSpace(description) ? $"Provided by {modId}" : description;
+        preset.SourceModId = modId;
+        preset.IsActive = false;
+
+        var baseEntry = preset.Entries.FirstOrDefault(e =>
+            string.Equals(e.Name, "Base Instruction", StringComparison.OrdinalIgnoreCase));
+        if (baseEntry != null && !string.IsNullOrWhiteSpace(baseInstruction))
+            baseEntry.Content = baseInstruction;
+
+        Presets.Add(preset);
+        return preset;
+    }
+
+    public int RemoveModPresets(string modId)
+    {
+        var doomed = Presets.Where(p => p.SourceModId == modId).Select(p => p.Id).ToList();
+        foreach (var id in doomed) RemovePreset(id);
+        return doomed.Count;
     }
 }

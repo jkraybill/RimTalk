@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Concurrent;
+using System.Threading;
 using System.Threading.Tasks;
 using RimTalk.Service;
 using RimTalk.Util;
@@ -11,6 +12,9 @@ namespace RimTalk.Error;
 public static class AIErrorHandler
 {
     private static bool _quotaWarningShown;
+    private static int _pendingGenerationFailures;
+    // Never reset (not even on load): the rotation notice is shown once per game session.
+    private static int _retryMessageShown;
     private static readonly ConcurrentQueue<Action> PendingMessages = new();
 
     public static void EnqueueMessage(Action action)
@@ -48,25 +52,6 @@ public static class AIErrorHandler
         }
         catch (Exception ex)
         {
-            // rim-universe #105: a request that received nothing streamed nothing, so it is asked
-            // once more on the same provider before any message; the stall is usually gone.
-            if (RetryPolicy.RetrySameProvider(ex, 0))
-            {
-                Logger.Warning($"{RetryPolicy.Describe(ex)}; nothing arrived, asking the same provider once more");
-                try
-                {
-                    return await operation();
-                }
-                catch (OperationCanceledException)
-                {
-                    throw;
-                }
-                catch (Exception again)
-                {
-                    ex = again;
-                }
-            }
-
             // If request had an image and failed, retry once silently without the image
             var currentReq = AIService.CurrentRequest;
             if (!string.IsNullOrEmpty(currentReq?.ImageBase64))
@@ -107,6 +92,10 @@ public static class AIErrorHandler
             try
             {
                 return await operation();
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
             }
             catch (Exception retryEx)
             {
@@ -173,22 +162,65 @@ public static class AIErrorHandler
 
     private static void ShowGenerationWarning(Exception ex)
     {
-        // rim-universe #105: the stack alone could not tell a first-byte timeout from a stall mid-stream.
-        Logger.Warning($"{RetryPolicy.Describe(ex)}\n{ex.StackTrace}");
+        // The stack trace alone cannot tell a connection timeout from a read timeout,
+        // because only the message says which one it was.
+        Logger.Warning($"{ex.GetType().Name}: {ex.Message}\n{ex.StackTrace}");
+        if (IsHiddenServerError(ex)) return;
+        ReportGenerationFailure(ex.Message);
+    }
+
+    public static bool TryHandlePromptFailure(Data.TalkRequest talkRequest, Data.PawnState pawnState)
+    {
+        string lastError = Prompt.ScribanParser.LastError;
+        if (talkRequest?.PromptMessages is { Count: > 0 })
+        {
+            if (!string.IsNullOrEmpty(lastError))
+                ReportGenerationFailure(lastError);
+            return false;
+        }
+
+        string errorMsg = lastError ?? "Prompt rendering produced no valid messages.";
+        var apiLog = Data.ApiHistory.AddRequest(talkRequest, Source.Data.Channel.Stream);
+        apiLog.IsError = true;
+        apiLog.Response = errorMsg;
+        apiLog.Payload = new Client.Payload("Unknown", Settings.Get()?.GetCurrentModel() ?? "Unknown", "", null, 0, errorMsg);
+        ReportGenerationFailure(errorMsg);
+        pawnState?.MarkRequestSpoken(talkRequest);
+        return true;
+    }
+
+    private static void ReportGenerationFailure(string errorMessage)
+    {
+        // One message per drain, however many failed. PendingMessages is drained once per
+        // frame, so failures that land between drains are shown together. Every failure is
+        // still logged above; this only collapses what the player sees.
+        if (Interlocked.Increment(ref _pendingGenerationFailures) > 1) return;
+
         PendingMessages.Enqueue(() =>
         {
-            string message = $"{"RimTalk.TalkService.GenerationFailed".Translate()}: {ex.Message}";
+            int failures = Interlocked.Exchange(ref _pendingGenerationFailures, 0);
+            string message = $"{"RimTalk.TalkService.GenerationFailed".Translate()}: {errorMessage}";
+            if (failures > 1) message = $"{message} (x{failures})";
             Messages.Message(message, MessageTypeDefOf.NeutralEvent, false);
         });
     }
 
+    private static bool IsHiddenServerError(Exception ex)
+    {
+        int? status = (ex as AIRequestException)?.Payload?.StatusCode;
+        return status >= 500 && Settings.Get()?.HideServerErrorNotifications == true;
+    }
+
     private static void ShowRetryMessage(Exception ex, string nextModel)
     {
+        if (IsHiddenServerError(ex)) return;
+        // Quota errors are reported once by the final failure warning if every API fails.
+        if (ex is QuotaExceededException) return;
+        if (Interlocked.Exchange(ref _retryMessageShown, 1) == 1) return;
         PendingMessages.Enqueue(() =>
         {
-            string messageKey = ex is QuotaExceededException ? "RimTalk.TalkService.QuotaReached" : "RimTalk.TalkService.APIError";
-            string message = $"{messageKey.Translate()}. {"RimTalk.TalkService.TryingNextAPI".Translate(nextModel)}";
-            Messages.Message(message, MessageTypeDefOf.NeutralEvent, false);
+            string message = $"{"RimTalk.TalkService.APIError".Translate()}. {"RimTalk.TalkService.TryingNextAPI".Translate(nextModel)}";
+            Messages.Message(message, MessageTypeDefOf.SilentInput, false);
         });
     }
 

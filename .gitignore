@@ -16,4 +16,5 @@ Directory.Build.props
 *.py
 
 Release_Mod/*
-AGENTS.md
+Docs/*
+*.local.md

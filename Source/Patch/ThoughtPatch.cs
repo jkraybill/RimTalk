@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Linq;
 using HarmonyLib;
 using RimTalk.Data;
+using RimTalk.PawnMemory;
 using RimTalk.Source.Data;
 using RimTalk.Util;
 using RimWorld;
@@ -74,6 +75,29 @@ public static class ThoughtTracker
     }
 }
 
+// Track active social interactions to suppress transient interaction thoughts from episodic memories
+[HarmonyPatch(typeof(Pawn_InteractionsTracker), nameof(Pawn_InteractionsTracker.TryInteractWith))]
+public static class PatchPawnInteractionsTrackerTryInteractWith
+{
+    [ThreadStatic]
+    private static int _depth;
+
+    public static bool InInteraction => _depth > 0;
+
+    public static void Prefix()
+    {
+        _depth++;
+    }
+
+    public static void Finalizer()
+    {
+        if (_depth > 0)
+        {
+            _depth--;
+        }
+    }
+}
+
 // Track memory thoughts when added
 [HarmonyPatch(typeof(MemoryThoughtHandler), nameof(MemoryThoughtHandler.TryGainMemory))]
 [HarmonyPatch([typeof(Thought_Memory), typeof(Pawn)])]
@@ -88,6 +112,9 @@ public static class PatchMemoryThoughtHandlerTryGainMemory
 
         if (newThought?.pawn == null)
             return;
+
+        // Record episodic memory toward other pawns
+        MemoryHookService.TryRecordThought(newThought, otherPawn);
 
         // Skip all social thoughts (chitchat, insults, compliments, etc.)
         if (newThought is Thought_MemorySocial)

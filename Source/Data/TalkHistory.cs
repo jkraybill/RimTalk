@@ -2,6 +2,7 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
+using RimTalk.Source.Data;
 using RimTalk.Util;
 using Verse;
 
@@ -9,179 +10,277 @@ namespace RimTalk.Data;
 
 public static class TalkHistory
 {
-    private static readonly ConcurrentDictionary<int, List<(Role role, string message)>> MessageHistory = new();
+    private static readonly ConcurrentDictionary<int, List<(Role role, string message, int tick)>> MessageHistory = new();
     private static readonly ConcurrentDictionary<Guid, int> SpokenTickCache = new() { [Guid.Empty] = 0 };
-
-    /// <summary>
-    /// Who said each generated line. rim-universe S169.
-    ///
-    /// Needed because a reply's RECIPIENT is the speaker of the line it answers, and
-    /// that was the only fact missing when CreateInteraction had to decide who a line
-    /// was addressed to. It had been falling back to the speaker themselves, which
-    /// logs every ordinary two-person exchange as a monologue.
-    ///
-    /// Names rather than Pawns: this is written from the streaming callback, off the
-    /// main thread, and holding pawn references there is how the rest of this file
-    /// learned not to.
-    /// </summary>
-    private static readonly ConcurrentDictionary<Guid, string> SpeakerCache = new();
-
-    public static void RecordSpeaker(Guid id, string name)
-    {
-        if (id == Guid.Empty || string.IsNullOrWhiteSpace(name)) return;
-        SpeakerCache[id] = name;
-    }
-
-    public static string GetSpeaker(Guid id) =>
-        id != Guid.Empty && SpeakerCache.TryGetValue(id, out var name) ? name : null;
-
-    /// <summary>
-    /// rim-universe #3. This was a ConcurrentBag, which is not a set: it has no hash
-    /// index, so Contains walks the whole thing. IsTalkIgnored is called on the
-    /// DISPLAY path for every generated talk, and the bag grows by one Guid every
-    /// time a user request pre-empts a queue — which is every player-initiated
-    /// conversation. A long session turns the interaction the player uses most into a
-    /// linear scan over thousands of entries.
-    ///
-    /// A dictionary makes it O(1). <see cref="Prune"/> makes it bounded, which the
-    /// bag never was: TalkHistory.Clear() only ever cleared MessageHistory.
-    /// </summary>
-    private static readonly ConcurrentDictionary<Guid, int> IgnoredTickCache = new();
-
-    /// <summary>
-    /// Two in-game days. A talk that could have been displayed two days ago cannot be
-    /// displayed now — the response objects it refers to are long gone — so anything
-    /// older is dead weight in both caches.
-    /// </summary>
-    public const int RememberTicks = 120000;   // GenDate.TicksPerDay * 2
-
-    /// <summary>Only walk the caches when one of them has grown enough to be worth it.</summary>
-    public const int PruneAbove = 512;
-
+    private static readonly ConcurrentDictionary<Guid, byte> IgnoredCache = new();
+    private static readonly ConcurrentDictionary<string, byte> IgnoredTexts = new();
+    
     // Add a new talk with the current game tick
     public static void AddSpoken(Guid id)
     {
         SpokenTickCache.TryAdd(id, GenTicks.TicksGame);
-        Prune();
     }
-
+    
     public static void AddIgnored(Guid id)
     {
-        IgnoredTickCache.TryAdd(id, GenTicks.TicksGame);
+        IgnoredCache.TryAdd(id, 0);
         var log = ApiHistory.GetApiLog(id);
-        log?.SpokenTick = -1;
-        Prune();
+        if (log == null) return;
+        log.SpokenTick = -1;
+        if (!string.IsNullOrWhiteSpace(log.Response))
+            IgnoredTexts.TryAdd(log.Response, 0);
     }
 
     public static int GetSpokenTick(Guid id)
     {
         return SpokenTickCache.TryGetValue(id, out var tick) ? tick : -1;
     }
-
+    
     public static bool IsTalkIgnored(Guid id)
     {
-        return IgnoredTickCache.ContainsKey(id);
-    }
-
-    /// <summary>
-    /// Drop entries older than <see cref="RememberTicks"/>. rim-universe #3: both
-    /// caches held one entry per talk for the entire session and neither was ever
-    /// trimmed. Guid.Empty is seeded at tick 0 and must survive — it is the sentinel
-    /// for "no parent talk", and pruning it makes every root talk look unspoken.
-    /// </summary>
-    static void Prune()
-    {
-        var now = GenTicks.TicksGame;
-        if (SpokenTickCache.Count <= PruneAbove && IgnoredTickCache.Count <= PruneAbove) return;
-
-        foreach (var pair in SpokenTickCache)
-            if (pair.Key != Guid.Empty && TalkCacheMath.Expired(pair.Value, now, RememberTicks))
-                SpokenTickCache.TryRemove(pair.Key, out _);
-
-        foreach (var pair in IgnoredTickCache)
-            if (TalkCacheMath.Expired(pair.Value, now, RememberTicks))
-                IgnoredTickCache.TryRemove(pair.Key, out _);
+        return IgnoredCache.ContainsKey(id);
     }
 
     public static void AddMessageHistory(Pawn pawn, string request, string response)
     {
         var messages = MessageHistory.GetOrAdd(pawn.thingIDNumber, _ => []);
+        int tick = Current.ProgramState == ProgramState.Playing ? GenTicks.TicksGame : 0;
 
         lock (messages)
         {
-            messages.Add((Role.User, request));
-            messages.Add((Role.AI, response));
+            if (!string.IsNullOrWhiteSpace(request))
+                messages.Add((Role.User, request, tick));
+            if (!string.IsNullOrWhiteSpace(response))
+                messages.Add((Role.AI, response, tick));
             EnsureMessageLimit(messages);
         }
     }
 
-    /// <summary>
-    /// What to send, already fitted to the token budget.
-    ///
-    /// rim-universe #9. The cap used to be a message COUNT applied on write, so a long
-    /// generated reply cost the same as a short one and whatever fell off the end was
-    /// gone. Now the store keeps everything and the budget is applied on read, with the
-    /// overflow collapsed rather than deleted.
-    /// </summary>
+    public static int GetLastMessageTick(Pawn pawn)
+    {
+        if (pawn == null || !MessageHistory.TryGetValue(pawn.thingIDNumber, out var history))
+            return -1;
+
+        lock (history)
+        {
+            return history.Count > 0 ? history[^1].tick : -1;
+        }
+    }
+
+    public static int GetHistoryCount(Pawn pawn)
+    {
+        if (pawn == null || !MessageHistory.TryGetValue(pawn.thingIDNumber, out var history))
+            return 0;
+
+        lock (history)
+        {
+            return history.Count;
+        }
+    }
+
+    public static List<(Role role, string message)> GetMessageHistory(List<Pawn> pawns, bool simplified = false)
+    {
+        if (pawns == null || pawns.Count == 0) return [];
+        if (pawns.Count == 1) return GetMessageHistory(pawns[0], simplified);
+
+        int currentTick = Current.ProgramState == ProgramState.Playing ? GenTicks.TicksGame : 0;
+        const int cutoffTicks = 20000; // 8 in-game hours (2500 ticks/hr * 8)
+
+        // 1. Gather all conversation entries across participating pawns
+        var merged = new List<(Role role, string message, int tick)>();
+        var seen = new HashSet<string>();
+
+        for (int i = 0; i < pawns.Count; i++)
+        {
+            var p = pawns[i];
+            if (p == null || !MessageHistory.TryGetValue(p.thingIDNumber, out var history))
+                continue;
+
+            lock (history)
+            {
+                for (int j = 0; j < history.Count; j++)
+                {
+                    var msg = history[j];
+                    if (currentTick > 0 && msg.tick > 0 && (currentTick - msg.tick) > cutoffTicks)
+                        continue;
+
+                    // Deduplicate identical message entries (e.g. shared across conversation participants)
+                    string key = $"{msg.tick}_{(int)msg.role}_{msg.message}";
+                    if (seen.Add(key))
+                    {
+                        merged.Add(msg);
+                    }
+                }
+            }
+        }
+
+        if (merged.Count == 0) return [];
+
+        // 2. Sort chronologically (earlier tick first; User prompt before AI response if same tick)
+        merged.Sort((a, b) =>
+        {
+            int tickCmp = a.tick.CompareTo(b.tick);
+            if (tickCmp != 0) return tickCmp;
+            if (a.role == Role.User && b.role != Role.User) return -1;
+            if (a.role != Role.User && b.role == Role.User) return 1;
+            return 0;
+        });
+
+        // 3. Ensure limit (conversation groups) and alternating structure
+        EnsureMessageLimit(merged);
+
+        // 4. Build output formatted list
+        return FormatHistoryMessages(merged, currentTick, simplified);
+    }
+
     public static List<(Role role, string message)> GetMessageHistory(Pawn pawn, bool simplified = false)
     {
         if (pawn == null || !MessageHistory.TryGetValue(pawn.thingIDNumber, out var history))
             return [];
+            
+        int currentTick = Current.ProgramState == ProgramState.Playing ? GenTicks.TicksGame : 0;
+        const int cutoffTicks = 20000; // 8 in-game hours (2500 ticks/hr * 8)
 
-        List<(Role, string)> cleaned;
+        List<(Role role, string message, int tick)> snapshot;
         lock (history)
         {
-            cleaned = new List<(Role, string)>();
-            foreach (var msg in history)
+            if (history.Count == 0) return [];
+            snapshot = new List<(Role role, string message, int tick)>(history.Count);
+            for (int i = 0; i < history.Count; i++)
             {
-                var content = msg.message;
-                if (simplified)
-                {
-                    if (msg.role == Role.AI)
-                        content = BuildAssistantHistoryText(content);
+                var msg = history[i];
+                if (currentTick > 0 && msg.tick > 0 && (currentTick - msg.tick) > cutoffTicks)
+                    continue;
 
-                    content = CleanHistoryText(content);
-                }
-
-                if (!string.IsNullOrWhiteSpace(content))
-                    cleaned.Add((msg.role, content));
+                snapshot.Add(msg);
             }
         }
 
-        var fitted = TalkMemory.Fit(cleaned, TokenBudget());
-        return fitted.AsMessages().Select(m => (m.Item1, m.Item2)).ToList();
+        return FormatHistoryMessages(snapshot, currentTick, simplified);
+    }
+
+    private static List<(Role role, string message)> FormatHistoryMessages(
+        List<(Role role, string message, int tick)> rawMessages,
+        int currentTick,
+        bool simplified)
+    {
+        if (rawMessages == null || rawMessages.Count == 0) return [];
+
+        var result = new List<(Role role, string message)>(rawMessages.Count);
+        for (int i = 0; i < rawMessages.Count; i++)
+        {
+            var msg = rawMessages[i];
+            if (simplified)
+            {
+                if (msg.role == Role.AI)
+                {
+                    int elapsed = (currentTick > 0 && msg.tick > 0) ? (currentTick - msg.tick) : -1;
+                    var content = BuildAssistantHistoryText(msg.message, elapsed);
+                    if (!string.IsNullOrWhiteSpace(content))
+                        result.Add((msg.role, content));
+                }
+                else
+                {
+                    // Retain causal triggers (prompt/topic/intent) to prevent context amnesia during emotional escalation (Approach B').
+                    // See: Docs/dialogue-history-architecture.md
+                    var trigger = msg.message?.Trim();
+                    if (!string.IsNullOrWhiteSpace(trigger))
+                    {
+                        var formatted = trigger.StartsWith("prompt:", StringComparison.OrdinalIgnoreCase) ? trigger : $"prompt: {trigger}";
+                        result.Add((msg.role, formatted));
+                    }
+                }
+            }
+            else if (!string.IsNullOrWhiteSpace(msg.message))
+            {
+                result.Add((msg.role, msg.message));
+            }
+        }
+
+        return result;
     }
 
     /// <summary>
-    /// Derived from the exchange count the player set, so one slider still means what
-    /// it says — but spent in tokens, which is the thing that actually costs money.
-    /// An exchange is an envelope plus a reply: call it 250 tokens.
+    /// Builds a compact causal prompt string from the dialogue request without environment/nearby/meta bloat.
+    /// Strips transient ambient data (nearby, wealth, room) to reduce tokens and prevent hallucinating outdated items.
+    /// See: Docs/dialogue-history-architecture.md
     /// </summary>
-    public const int TokensPerExchange = 250;
-
-    static int TokenBudget() =>
-        Math.Max(1, Settings.Get().Context.ConversationHistoryCount) * TokensPerExchange;
-
-    private static void EnsureMessageLimit(List<(Role role, string message)> messages)
+    public static string BuildCausalSummary(TalkRequest talkRequest, string intent, string topic)
     {
-        // First, ensure alternating pattern by removing consecutive duplicates from the end
-        for (int i = messages.Count - 1; i > 0; i--)
+        if (talkRequest == null) return "";
+
+        if (talkRequest.TalkType.IsFromUser() || talkRequest.IsAnnouncement)
+            return (talkRequest.RawPrompt ?? topic ?? "").Trim();
+
+        // For events and quests, record only the compact incident label in history (avoids bloating multi-turn context)
+        if (talkRequest.TalkType is TalkType.Event or TalkType.QuestOffer or TalkType.QuestEnd)
         {
-            if (messages[i].role == messages[i - 1].role)
+            return ExtractEventLabel(talkRequest.Prompt ?? topic);
+        }
+
+        if (!string.IsNullOrWhiteSpace(topic))
+            return topic.Trim();
+
+        if (!string.IsNullOrWhiteSpace(intent))
+            return intent.Trim();
+
+        return (talkRequest.RawPrompt ?? "").Trim();
+    }
+
+    private static string ExtractEventLabel(string text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return "Incident";
+
+        var firstLine = text.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries).FirstOrDefault()?.Trim() ?? "";
+        if (firstLine.StartsWith("(") && firstLine.Contains(":"))
+        {
+            int colonIdx = firstLine.IndexOf(':');
+            int closeParen = firstLine.LastIndexOf(')');
+            if (colonIdx >= 0 && closeParen > colonIdx)
             {
-                // Remove the earlier message of the consecutive pair
-                messages.RemoveAt(i - 1);
+                string extracted = firstLine.Substring(colonIdx + 1, closeParen - colonIdx - 1).Trim();
+                if (!string.IsNullOrEmpty(extracted))
+                {
+                    string target = ExtractTargetSuffix(text);
+                    return !string.IsNullOrEmpty(target) && !extracted.Contains(target)
+                        ? $"{extracted} {target}"
+                        : extracted;
+                }
             }
         }
 
-        // The store keeps everything the nightly collapse has not yet compressed; the
-        // budget is applied on read by TalkMemory. This is only a runaway guard, and it
-        // is deliberately far above any window a player would set. rim-universe #9:
-        // the old line here was `messages.Count > ConversationHistoryCount * 2`, which
-        // at the default of 1 meant the model saw exactly one prior turn and everything
-        // else was destroyed on write.
-        const int hardCeiling = 200;
-        while (messages.Count > hardCeiling)
+        var cleaned = text.Trim();
+        int openBracket = cleaned.IndexOf('[');
+        int closeBracket = cleaned.IndexOf(']');
+        if (openBracket >= 0)
+        {
+            int end = closeBracket > openBracket ? closeBracket : cleaned.Length;
+            cleaned = cleaned.Substring(openBracket + 1, end - openBracket - 1).Trim();
+        }
+        var bodyLine = cleaned.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries).FirstOrDefault()?.Trim();
+        if (string.IsNullOrWhiteSpace(bodyLine)) return "Incident";
+        if (bodyLine.Length > 60) bodyLine = bodyLine.Substring(0, 57) + "...";
+        return bodyLine;
+    }
+
+    private static string ExtractTargetSuffix(string text)
+    {
+        int targetIdx = text.IndexOf("(Target:", StringComparison.OrdinalIgnoreCase);
+        if (targetIdx >= 0)
+        {
+            int endParen = text.IndexOf(')', targetIdx);
+            if (endParen > targetIdx)
+            {
+                return text.Substring(targetIdx, endParen - targetIdx + 1).Trim();
+            }
+        }
+        return null;
+    }
+
+    private static void EnsureMessageLimit(List<(Role role, string message, int tick)> messages)
+    {
+        int maxMessages = Settings.Get()?.Context?.ConversationHistoryCount ?? 2;
+        while (messages.Count > maxMessages * 2)
         {
             messages.RemoveAt(0);
         }
@@ -194,13 +293,14 @@ public static class TalkHistory
         return cleaned.Replace("\r\n", " ").Replace("\n", " ").Replace("\r", " ").Trim();
     }
 
-    private static string BuildAssistantHistoryText(string response)
+    private static string BuildAssistantHistoryText(string response, int elapsedTicks = -1)
     {
         if (string.IsNullOrWhiteSpace(response)) return "";
 
         var lines = new List<string>();
         var trimmed = response.Trim();
-        if (trimmed.StartsWith("[") || trimmed.StartsWith("{"))
+
+        if (trimmed.StartsWith("["))
         {
             try
             {
@@ -209,17 +309,39 @@ public static class TalkHistory
                 {
                     foreach (var r in parsed)
                     {
-                        if (r == null) continue;
+                        if (r == null || (!string.IsNullOrWhiteSpace(r.Text) && IgnoredTexts.ContainsKey(r.Text))) continue;
                         var text = r.Text;
                         if (string.IsNullOrWhiteSpace(text)) continue;
                         var name = r.Name;
                         lines.Add(string.IsNullOrWhiteSpace(name) ? text : $"{name}: {text}");
                     }
+                    return lines.Count > 0 ? string.Join("\n", lines) : "";
                 }
             }
             catch
             {
                 lines.Clear();
+            }
+        }
+        else if (trimmed.StartsWith("{"))
+        {
+            try
+            {
+                var single = JsonUtil.DeserializeFromJson<TalkResponse>(trimmed);
+                if (single != null)
+                {
+                    if (!string.IsNullOrWhiteSpace(single.Text) && IgnoredTexts.ContainsKey(single.Text))
+                        return "";
+                    if (!string.IsNullOrWhiteSpace(single.Text))
+                    {
+                        var name = single.Name;
+                        return string.IsNullOrWhiteSpace(name) ? single.Text : $"{name}: {single.Text}";
+                    }
+                    return "";
+                }
+            }
+            catch
+            {
             }
         }
 
@@ -231,72 +353,11 @@ public static class TalkHistory
         return string.Join("\n", lines);
     }
 
-    /// <summary>
-    /// Wipes everything. Called when a game is loaded, before <see cref="Restore"/>
-    /// puts the saved history back, and by the debug window on demand.
-    /// </summary>
     public static void Clear()
     {
-        SpeakerCache.Clear();
         MessageHistory.Clear();
+        IgnoredCache.Clear();
+        IgnoredTexts.Clear();
         // clearing spokenCache may block child talks waiting to display
-    }
-
-    /// <summary>
-    /// The nightly pass. rim-universe #9: this used to be Clear() — "clear LLM history
-    /// daily to prevent repetitive/degraded dialogue" — which is a real problem solved
-    /// by amnesia. Collapse instead: the envelopes go, the speech stays as one line,
-    /// and a pawn can still refer to yesterday.
-    /// </summary>
-    public static void CollapseAll()
-    {
-        foreach (var id in MessageHistory.Keys.ToList())
-        {
-            if (!MessageHistory.TryGetValue(id, out var messages)) continue;
-            lock (messages)
-            {
-                var digest = TalkMemory.Digest(messages);
-                messages.Clear();
-                if (digest != null) messages.Add((Role.AI, digest));
-            }
-        }
-    }
-
-    /// <summary>
-    /// Everything, flattened for the save. Bounded: a decades-long colony must not grow
-    /// a save file without limit, and the oldest exchanges have already been collapsed
-    /// by the nightly pass.
-    /// </summary>
-    public const int MaxSavedTurns = 400;
-
-    public static List<ChatTurn> Snapshot()
-    {
-        var all = new List<ChatTurn>();
-        foreach (var pair in MessageHistory)
-        {
-            var messages = pair.Value;
-            if (messages == null) continue;
-            lock (messages)
-                foreach (var (role, message) in messages)
-                    if (!string.IsNullOrWhiteSpace(message))
-                        all.Add(new ChatTurn { PawnId = pair.Key, Role = role, Text = message });
-        }
-
-        // Trim the oldest first, and only whole pawns' worth is not worth the
-        // complexity — a flat cap keeps the newest and that is what a prompt uses.
-        if (all.Count > MaxSavedTurns) all.RemoveRange(0, all.Count - MaxSavedTurns);
-        return all;
-    }
-
-    public static void Restore(List<ChatTurn> turns)
-    {
-        MessageHistory.Clear();
-        if (turns == null) return;
-
-        foreach (var turn in turns)
-        {
-            if (turn == null || string.IsNullOrWhiteSpace(turn.Text)) continue;
-            MessageHistory.GetOrAdd(turn.PawnId, _ => []).Add((turn.Role, turn.Text));
-        }
     }
 }
