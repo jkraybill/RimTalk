@@ -12,33 +12,108 @@ public static class TalkHistory
 {
     private static readonly ConcurrentDictionary<int, List<(Role role, string message, int tick)>> MessageHistory = new();
     private static readonly ConcurrentDictionary<Guid, int> SpokenTickCache = new() { [Guid.Empty] = 0 };
-    private static readonly ConcurrentDictionary<Guid, byte> IgnoredCache = new();
-    private static readonly ConcurrentDictionary<string, byte> IgnoredTexts = new();
-    
+    // Upstream's ignored response texts, stamped and pruned like the rest (rim-universe #3).
+    private static readonly ConcurrentDictionary<string, int> IgnoredTexts = new();
+
+
+    /// <summary>
+    /// Who said each generated line. rim-universe S169.
+    ///
+    /// Needed because a reply's RECIPIENT is the speaker of the line it answers, and
+    /// that was the only fact missing when CreateInteraction had to decide who a line
+    /// was addressed to. It had been falling back to the speaker themselves, which
+    /// logs every ordinary two-person exchange as a monologue.
+    ///
+    /// Names rather than Pawns: this is written from the streaming callback, off the
+    /// main thread, and holding pawn references there is how the rest of this file
+    /// learned not to.
+    /// </summary>
+    private static readonly ConcurrentDictionary<Guid, string> SpeakerCache = new();
+
+    public static void RecordSpeaker(Guid id, string name)
+    {
+        if (id == Guid.Empty || string.IsNullOrWhiteSpace(name)) return;
+        SpeakerCache[id] = name;
+    }
+
+    public static string GetSpeaker(Guid id) =>
+        id != Guid.Empty && SpeakerCache.TryGetValue(id, out var name) ? name : null;
+
+    /// <summary>
+    /// rim-universe #3. This was a ConcurrentBag, which is not a set: it has no hash
+    /// index, so Contains walks the whole thing. IsTalkIgnored is called on the
+    /// DISPLAY path for every generated talk, and the bag grows by one Guid every
+    /// time a user request pre-empts a queue — which is every player-initiated
+    /// conversation. A long session turns the interaction the player uses most into a
+    /// linear scan over thousands of entries.
+    ///
+    /// A dictionary makes it O(1). <see cref="Prune"/> makes it bounded, which the
+    /// bag never was: TalkHistory.Clear() only ever cleared MessageHistory.
+    /// </summary>
+    private static readonly ConcurrentDictionary<Guid, int> IgnoredTickCache = new();
+
+    /// <summary>
+    /// Two in-game days. A talk that could have been displayed two days ago cannot be
+    /// displayed now — the response objects it refers to are long gone — so anything
+    /// older is dead weight in both caches.
+    /// </summary>
+    public const int RememberTicks = 120000;   // GenDate.TicksPerDay * 2
+
+    /// <summary>Only walk the caches when one of them has grown enough to be worth it.</summary>
+    public const int PruneAbove = 512;
+
     // Add a new talk with the current game tick
     public static void AddSpoken(Guid id)
     {
         SpokenTickCache.TryAdd(id, GenTicks.TicksGame);
+        Prune();
     }
-    
+
     public static void AddIgnored(Guid id)
     {
-        IgnoredCache.TryAdd(id, 0);
+        IgnoredTickCache.TryAdd(id, GenTicks.TicksGame);
         var log = ApiHistory.GetApiLog(id);
-        if (log == null) return;
-        log.SpokenTick = -1;
-        if (!string.IsNullOrWhiteSpace(log.Response))
-            IgnoredTexts.TryAdd(log.Response, 0);
+        if (log != null)
+        {
+            log.SpokenTick = -1;
+            if (!string.IsNullOrWhiteSpace(log.Response))
+                IgnoredTexts.TryAdd(log.Response, GenTicks.TicksGame);
+        }
+        Prune();
     }
 
     public static int GetSpokenTick(Guid id)
     {
         return SpokenTickCache.TryGetValue(id, out var tick) ? tick : -1;
     }
-    
+
     public static bool IsTalkIgnored(Guid id)
     {
-        return IgnoredCache.ContainsKey(id);
+        return IgnoredTickCache.ContainsKey(id);
+    }
+
+    /// <summary>
+    /// Drop entries older than <see cref="RememberTicks"/>. rim-universe #3: both
+    /// caches held one entry per talk for the entire session and neither was ever
+    /// trimmed. Guid.Empty is seeded at tick 0 and must survive — it is the sentinel
+    /// for "no parent talk", and pruning it makes every root talk look unspoken.
+    /// </summary>
+    static void Prune()
+    {
+        var now = GenTicks.TicksGame;
+        if (SpokenTickCache.Count <= PruneAbove && IgnoredTickCache.Count <= PruneAbove && IgnoredTexts.Count <= PruneAbove) return;
+
+        foreach (var pair in SpokenTickCache)
+            if (pair.Key != Guid.Empty && TalkCacheMath.Expired(pair.Value, now, RememberTicks))
+                SpokenTickCache.TryRemove(pair.Key, out _);
+
+        foreach (var pair in IgnoredTickCache)
+            if (TalkCacheMath.Expired(pair.Value, now, RememberTicks))
+                IgnoredTickCache.TryRemove(pair.Key, out _);
+
+        foreach (var pair in IgnoredTexts)
+            if (TalkCacheMath.Expired(pair.Value, now, RememberTicks))
+                IgnoredTexts.TryRemove(pair.Key, out _);
     }
 
     public static void AddMessageHistory(Pawn pawn, string request, string response)
@@ -353,10 +428,15 @@ public static class TalkHistory
         return string.Join("\n", lines);
     }
 
+    /// <summary>
+    /// Wipes everything. Called when a game is loaded, before <see cref="Restore"/>
+    /// puts the saved history back, and by the debug window on demand.
+    /// </summary>
     public static void Clear()
     {
+        SpeakerCache.Clear();
         MessageHistory.Clear();
-        IgnoredCache.Clear();
+        IgnoredTickCache.Clear();
         IgnoredTexts.Clear();
         // clearing spokenCache may block child talks waiting to display
     }

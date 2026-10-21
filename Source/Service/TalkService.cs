@@ -58,6 +58,9 @@ public static class TalkService
             talkRequest.Recipient = null;
         }
 
+        // Recipient may have just been nulled above; `?.` keeps IsPlayer() from being
+        // called on null, which returned true when no player pawn existed and inserted a
+        // null that NREd downstream in GetPawnStatusFull (rim-universe).
         bool isPlayerAnnouncement = talkRequest.IsAnnouncement && talkRequest.Recipient?.IsPlayer() == true;
         Pawn mainPawn = isPlayerAnnouncement ? talkRequest.Recipient : talkRequest.Initiator;
 
@@ -216,6 +219,9 @@ public static class TalkService
                         talkResponse.ParentTalkId = receivedResponses.Last().Id;
                     }
 
+                    // Who said it, so the NEXT line can be addressed to them.
+                    TalkHistory.RecordSpeaker(talkResponse.Id, talkResponse.Name);
+
                     // All LLM-generated dialogue in response to an announcement are conversational replies,
                     // NOT announcements themselves (the actual announcement is the initiator's user prompt).
                     if (talkRequest.IsAnnouncement || talkResponse.TalkType == TalkType.Announcement)
@@ -285,7 +291,7 @@ public static class TalkService
         finally
         {
             var pState = Cache.Get(initiator);
-            pState?.IsGeneratingTalk = false;
+            if (pState != null) pState.IsGeneratingTalk = false;
         }
     }
 
@@ -445,13 +451,82 @@ public static class TalkService
         return talkResponse;
     }
 
+
+    /// <summary>
+    /// Who a generated line is addressed to. rim-universe S169, from JK's screenshot:
+    /// four lines of an obvious back-and-forth, every one of them logged as a
+    /// monologue.
+    ///
+    /// It was `talk.GetTarget() ?? pawn`. GetTarget reads the model's optional
+    /// "target" field, and the prompt only asks for it "if social interaction
+    /// occurs" — so 61% of lines in a real session carry none, and the fallback made
+    /// every one of those speakers their own recipient. That is the monologue signature, and it
+    /// silently disabled ApplySocialEffects too, which is guarded on
+    /// `pawn != recipient`.
+    ///
+    /// Three sources, most reliable first:
+    ///
+    ///  1. What the model said, when it said anything.
+    ///  2. The speaker of the line this one is REPLYING to. Not a guess — the
+    ///     ParentTalkId link is built as the stream arrives.
+    ///  3. The only other person in the scene, when there is exactly one. Two people
+    ///     in a room are talking to each other; three might not be, so a crowd falls
+    ///     through rather than being assigned a recipient at random.
+    ///
+    /// Falls back to the speaker, which is a real monologue: a lone colonist muttering
+    /// is a thing this mod deliberately does.
+    /// </summary>
+    private static Pawn RecipientOf(Pawn pawn, TalkResponse talk)
+    {
+        var stated = talk.GetTarget();
+        if (stated != null && stated != pawn) return stated;
+
+        var parentSpeaker = TalkHistory.GetSpeaker(talk.ParentTalkId);
+        if (parentSpeaker != null)
+        {
+            var replyingTo = Cache.GetByName(parentSpeaker)?.Pawn;
+            if (replyingTo != null && replyingTo != pawn) return replyingTo;
+        }
+
+        var others = PawnSelector.GetAllNearByPawns(pawn)
+            .Where(p => p != null && p != pawn && !p.Dead && (p.RaceProps?.Humanlike ?? false))
+            .Take(2)
+            .ToList();
+
+        return others.Count == 1 ? others[0] : pawn;
+    }
+
+    /// <summary>
+    /// Whether a social memory ABOUT this pawn will still resolve after a save.
+    /// rim-universe #47.
+    ///
+    /// Thought_MemorySocial stores its subject by reference. A raider talks, a
+    /// colonist gains a memory pointing at them, the raider dies and their corpse
+    /// burns, and the save carries a reference to nothing — which RimWorld reports as
+    /// "referenced (xml node name: otherPawn) but is not deep-saved. This will cause
+    /// errors during loading", sixteen times in one session and forty-six in the one
+    /// before.
+    ///
+    /// The player's own people are the ones the save keeps and the only ones a lasting
+    /// opinion is worth holding. A raider being memorable is not worth a corrupt load,
+    /// and RimTalk having a view on somebody already over the horizon buys nothing.
+    ///
+    /// Not a claim about who may TALK — enemies and other factions still speak, and
+    /// their lines still appear. Only about who gets a permanent memory written about
+    /// them.
+    /// </summary>
+    private static bool Persists(Pawn p) =>
+        p != null
+        && (p.RaceProps?.Humanlike ?? false)
+        && (p.IsFreeColonist || p.IsSlaveOfColony || p.IsPrisonerOfColony);
+
     private static void CreateInteraction(Pawn pawn, TalkResponse talk)
     {
         // Create the interaction log entry, which triggers the display of the talk bubble in-game.
         InteractionDef intDef = RimTalkInteractionDef;
         if (intDef == null) return;
 
-        var recipient = talk.GetTarget() ?? pawn;
+        var recipient = RecipientOf(pawn, talk);
         var playLogEntryInteraction = new PlayLogEntry_RimTalkInteraction(intDef, pawn, recipient, null);
         var apiLog = ApiHistory.GetApiLog(talk.Id);
         if (apiLog != null)
@@ -471,7 +546,7 @@ public static class TalkService
         
         Find.PlayLog.Add(playLogEntryInteraction);
 
-        if (Settings.Get().ApplyMoodAndSocialEffects && pawn != recipient)
+        if (Settings.Get().ApplyMoodAndSocialEffects && pawn != recipient && Persists(recipient) && Persists(pawn))
         {
             var interactionType = talk.GetInteractionType();
             var memory = interactionType.GetThoughtDef();
