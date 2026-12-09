@@ -294,6 +294,9 @@ public class OpenAIClient(
     private Task<string> SendRequestAsync(string jsonContent, DownloadHandler downloadHandler) =>
         SendHttpAsync(jsonContent, null);
 
+    // How long a streamed remote call waits for its headers before it is asked again (rim-universe#331).
+    private const float StreamedHeaderTimeout = 20f;
+
     private async Task<string> SendHttpAsync(string jsonContent, OpenAIStreamHandler streamHandler)
     {
         if (string.IsNullOrEmpty(_endpointUrl))
@@ -304,17 +307,46 @@ public class OpenAIClient(
 
         Logger.Debug($"API request: {_endpointUrl}\n{jsonContent}");
 
-        using var request = new HttpRequestMessage(HttpMethod.Post, _endpointUrl);
-        request.Content = new StringContent(jsonContent, Encoding.UTF8, "application/json");
-        AddAuthHeaders(request, apiKey, extraHeaders);
-
         bool isLocal = LocalHost.IsLocal(new Uri(_endpointUrl).DnsSafeHost);
-        float connectTimeout = isLocal ? 300f : 60f;
+        // A streamed remote call gets its headers back as soon as the provider accepts it, so a long wait for them is a
+        // stalled connection, not a slow model: give up sooner and ask once more on a fresh request (rim-universe#331).
+        // A non-streamed call's wait covers the whole generation, so it keeps the long timeout and a single try.
+        bool streamedRemote = streamHandler != null && !isLocal;
+        float connectTimeout = isLocal ? 300f : streamedRemote ? StreamedHeaderTimeout : 60f;
+        int attempts = streamedRemote ? 2 : 1;
         const float readTimeout = 60f;
 
-        using var timeoutCts = new CancellationTokenSource();
-        using var response = await HttpUtil.SendWithTimeoutAsync(request, connectTimeout, timeoutCts,
-            streamHandler != null ? HttpCompletionOption.ResponseHeadersRead : HttpCompletionOption.ResponseContentRead);
+        HttpRequestMessage request = null;
+        CancellationTokenSource timeoutCts = null;
+        HttpResponseMessage response = null;
+        for (int attempt = 1; ; attempt++)
+        {
+            request = new HttpRequestMessage(HttpMethod.Post, _endpointUrl);
+            request.Content = new StringContent(jsonContent, Encoding.UTF8, "application/json");
+            AddAuthHeaders(request, apiKey, extraHeaders);
+            timeoutCts = new CancellationTokenSource();
+            try
+            {
+                response = await HttpUtil.SendWithTimeoutAsync(request, connectTimeout, timeoutCts,
+                    streamHandler != null ? HttpCompletionOption.ResponseHeadersRead : HttpCompletionOption.ResponseContentRead);
+                break;
+            }
+            catch (TimeoutException) when (attempt < attempts)
+            {
+                Logger.Warning($"No response in {connectTimeout}s; asking again (try {attempt + 1} of {attempts})");
+                request.Dispose();
+                timeoutCts.Dispose();
+            }
+            catch
+            {
+                request.Dispose();
+                timeoutCts.Dispose();
+                throw;
+            }
+        }
+        using var _request = request;
+        using var _timeoutCts = timeoutCts;
+        using var _response = response;
         if (response == null) return null;
 
         int statusCode = (int)response.StatusCode;
